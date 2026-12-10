@@ -1,121 +1,127 @@
 package bin
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 )
 
-// The two hosts chisel's bin client (support-bins) talks to. The info endpoint
-// lives on APIHost; the download URL must resolve to one of these (client-side
-// allow-list), so we serve the artifact from DownloadHost.
+// The hosts chisel's bin store client talks to: production by default, staging
+// when CHISEL_BIN_STAGING is set. The client only downloads from the host it
+// resolved on, so the artifact is served from whichever host was asked.
 const (
-	APIHost      = "api.staging.snapcraft.io"
-	DownloadHost = "storage.snapcraftcontent.com"
+	APIHost        = "api.snapcraft.io"
+	StagingAPIHost = "api.staging.snapcraft.io"
 
-	infoPrefix     = "/v2/bins/info/"
-	downloadPrefix = "/chisel-proxy/"
+	resolvePath    = "/v2/revisions/resolve"
+	downloadPrefix = "/chisel-proxy/bins/"
+
+	maxResolveBody = 1 << 20
 )
 
-// Store is a fake snap-store bins endpoint serving the given bins. Each bin
-// carries the track/risk chisel will request for it.
+// Store is a fake snap-store bins endpoint serving the given bins.
 type Store struct {
 	bins map[string]*Bin // realname -> bin
 }
 
-// NewStore indexes bins by their (stripped) realname.
-func NewStore(bins []*Bin) *Store {
+// NewStore indexes bins by their realname.
+func NewStore(bins []*Bin) (*Store, error) {
 	m := make(map[string]*Bin, len(bins))
 	for _, b := range bins {
+		if _, ok := m[b.Name]; ok {
+			return nil, fmt.Errorf("bin %q given more than once", b.Name)
+		}
 		m[b.Name] = b
 	}
-	return &Store{bins: m}
+	return &Store{bins: m}, nil
 }
 
 // Hosts are the TLS hosts the proxy must intercept for this store.
-func (s *Store) Hosts() []string { return []string{APIHost, DownloadHost} }
+func (s *Store) Hosts() []string { return []string{APIHost, StagingAPIHost} }
 
-func (s *Store) downloadURL(b *Bin) string {
-	return "https://" + DownloadHost + downloadPrefix + b.Name + ".tar.xz"
-}
-
-// Handler answers the info and download endpoints. It routes by path, so it
-// works for both intercepted hosts.
-func (s *Store) Handler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case strings.HasPrefix(r.URL.Path, infoPrefix):
-			name := strings.TrimPrefix(r.URL.Path, infoPrefix)
-			b, ok := s.bins[name]
-			if !ok {
-				http.NotFound(w, r)
-				return
-			}
-			s.writeInfo(w, b)
-		case strings.HasPrefix(r.URL.Path, downloadPrefix):
-			name := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, downloadPrefix), ".tar.xz")
-			b, ok := s.bins[name]
-			if !ok {
-				http.NotFound(w, r)
-				return
-			}
-			w.Header().Set("Content-Type", "application/x-xz")
-			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b.TarXZ)))
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(b.TarXZ)
-		default:
-			http.NotFound(w, r)
+// Serve answers a resolve or download request for one of the store's bins and
+// reports whether it did. A request for anything else is left untouched, body
+// included, so the caller can send it on to the real store.
+func (s *Store) Serve(w http.ResponseWriter, r *http.Request) bool {
+	switch {
+	case r.Method == http.MethodPost && r.URL.Path == resolvePath:
+		return s.serveResolve(w, r)
+	case strings.HasPrefix(r.URL.Path, downloadPrefix):
+		name := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, downloadPrefix), ".tar.xz")
+		b, ok := s.bins[name]
+		if !ok {
+			return false
 		}
-	})
+		w.Header().Set("Content-Type", "application/x-xz")
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b.TarXZ)))
+		_, _ = w.Write(b.TarXZ)
+		return true
+	}
+	return false
 }
 
-// The JSON shapes below mirror chisel's binInfoResponse channel-map schema.
-type infoResponse struct {
-	Name       string       `json:"name"`
-	PackageID  string       `json:"package-id"`
-	ChannelMap []channelMap `json:"channel-map"`
+// The JSON shapes below mirror the store's revisions/resolve endpoint, as far
+// as chisel reads it.
+type resolveRequest struct {
+	Packages []struct {
+		InstanceKey string `json:"instance-key"`
+		Name        string `json:"name"`
+	} `json:"packages"`
 }
 
-type channelMap struct {
-	Channel struct {
-		Name     string `json:"name"`
-		Risk     string `json:"risk"`
-		Track    string `json:"track"`
-		Platform struct {
-			Architecture string `json:"architecture"`
-		} `json:"platform"`
-	} `json:"channel"`
-	Revision struct {
-		Version  string `json:"version"`
-		Revision int    `json:"revision"`
-		Download struct {
-			URL     string `json:"url"`
-			SHA3384 string `json:"sha3-384"`
-			Size    int64  `json:"size"`
-		} `json:"download"`
-		Platforms []struct {
-			Architecture string `json:"architecture"`
-		} `json:"platforms"`
-	} `json:"revision"`
+type resolveResponse struct {
+	PackageResults []resolveResult `json:"package-results"`
 }
 
-func (s *Store) writeInfo(w http.ResponseWriter, b *Bin) {
-	var cm channelMap
-	cm.Channel.Name = b.Track + "/" + b.Risk
-	cm.Channel.Risk = b.Risk
-	cm.Channel.Track = b.Track
-	cm.Channel.Platform.Architecture = b.Arch
-	cm.Revision.Version = b.Version
-	cm.Revision.Revision = 1
-	cm.Revision.Download.URL = s.downloadURL(b)
-	cm.Revision.Download.SHA3384 = b.SHA3384
-	cm.Revision.Download.Size = int64(b.Size)
-	cm.Revision.Platforms = []struct {
-		Architecture string `json:"architecture"`
-	}{{Architecture: b.Arch}}
+type resolveResult struct {
+	InstanceKey string `json:"instance-key"`
+	Status      string `json:"status"`
+	Result      struct {
+		Revision struct {
+			Version  string `json:"version"`
+			Revision int    `json:"revision"`
+			Download struct {
+				URL     string `json:"url"`
+				SHA3384 string `json:"sha3-384"`
+				Size    int    `json:"size"`
+			} `json:"download"`
+		} `json:"revision"`
+	} `json:"result"`
+}
 
-	resp := infoResponse{Name: b.Name, PackageID: b.Name, ChannelMap: []channelMap{cm}}
+// serveResolve answers a resolve request whose packages are all ours, whatever
+// channel, os or architecture it asks for: an injected bin stands in for every
+// revision of its name. chisel resolves one package per request, so a request
+// naming any other package is left whole for the real store.
+func (s *Store) serveResolve(w http.ResponseWriter, r *http.Request) bool {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxResolveBody))
+	_ = r.Body.Close()
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	if err != nil {
+		return false
+	}
+	var req resolveRequest
+	if err := json.Unmarshal(body, &req); err != nil || len(req.Packages) == 0 {
+		return false
+	}
+	var resp resolveResponse
+	for _, p := range req.Packages {
+		b, ok := s.bins[p.Name]
+		if !ok {
+			return false
+		}
+		res := resolveResult{InstanceKey: p.InstanceKey, Status: "ok"}
+		res.Result.Revision.Version = b.Version
+		res.Result.Revision.Revision = 1
+		res.Result.Revision.Download.URL = "https://" + r.Host + downloadPrefix + b.Name + ".tar.xz"
+		res.Result.Revision.Download.SHA3384 = b.SHA3384
+		res.Result.Revision.Download.Size = b.Size
+		resp.PackageResults = append(resp.PackageResults, res)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
+	return true
 }

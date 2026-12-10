@@ -3,12 +3,13 @@
 # Inject a not-yet-published "bin" package into a chiselled rootfs using
 # chisel-proxy.
 #
-# The bin payload (bin-demo-hello/) and its slice (bin-demo-hello.yaml) live
-# beside this script; the release is a minimal format-v3 checkout under
-# chisel-releases/. A bin-*/ directory is classified as a bin package (chisel's
-# own naming convention): chisel-proxy packs it into a tar.xz, splices the slice,
-# and serves it over a TLS-intercepted snap store, while everything else comes
-# from the real archive.
+# The bin payload (bin-demo-hello/) and its slice (demo-hello.yaml) live beside
+# this script; the release is a minimal format-v3 checkout under chisel-releases/
+# that declares the "bin" store. A bin-*/ directory is classified as a bin
+# package (chisel's own naming convention): chisel-proxy packs it into a tar.xz,
+# splices the slice into bin-slices/ (it has a store: field), and serves the
+# package over a TLS-intercepted snap store, while everything else comes from the
+# real archive and the real store.
 #
 # The interception relies on SSL_CERT_FILE: honoured on Linux, and on macOS by
 # a chisel built with Go 1.27+. Needs a bins-capable chisel (built from a branch
@@ -35,12 +36,12 @@ mkdir -p "$WORK"
 go -C "$REPO" build -o "$WORK/chisel-proxy" ./cmd/chisel-proxy
 
 # cut rootfs: bin-demo-hello/ (a bin-*/ dir) is packed into a tar.xz and
-# bin-demo-hello.yaml is spliced in; chisel-proxy MITMs the snap store.
+# demo-hello.yaml is spliced in; chisel-proxy MITMs the snap store.
 rm -rf "$WORK/rootfs"
 mkdir -p "$WORK/rootfs"
 CHISEL="$CHISEL" "$WORK/chisel-proxy" cut \
     --release "$HERE/chisel-releases" \
     "$HERE/bin-$PKG" \
-    "$HERE/bin-$PKG.yaml" \
+    "$HERE/$PKG.yaml" \
     -- \
     "bin-${PKG}_bins" --root "$WORK/rootfs"

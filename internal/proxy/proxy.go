@@ -5,6 +5,7 @@
 package proxy
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -15,9 +16,8 @@ import (
 	"github.com/lczyk/chisel-proxy/internal/apt"
 )
 
-// Proxy serves one archive and passes everything else through. When bin MITM is
-// enabled it also terminates TLS for a set of hosts and answers them from a
-// handler (the fake bin store).
+// Proxy serves one archive and passes everything else through. With TLS
+// interception enabled it also answers a set of HTTPS hosts.
 type Proxy struct {
 	archive  *apt.Archive
 	direct   http.RoundTripper
@@ -25,24 +25,21 @@ type Proxy struct {
 	local    atomic.Int64
 	upstream atomic.Int64
 
-	ca         *certAuthority
-	binHandler http.Handler
-	mitmHosts  map[string]bool
+	mitm *mitm
 }
 
-// EnableMITM turns on TLS interception for the given hosts, answering them from
-// h. It returns the ephemeral CA certificate in PEM form, which the caller must
-// hand to chisel via SSL_CERT_FILE so the forged certs are trusted.
-func (p *Proxy) EnableMITM(hosts []string, h http.Handler) ([]byte, error) {
+// EnableMITM turns on TLS interception for the given hosts, offering each of
+// their requests to intercept. Call it before Start. It returns the ephemeral
+// CA certificate in PEM form, which the caller must hand to chisel via
+// SSL_CERT_FILE so the forged certs are trusted.
+func (p *Proxy) EnableMITM(hosts []string, intercept Interceptor) ([]byte, error) {
 	ca, err := newCertAuthority()
 	if err != nil {
 		return nil, err
 	}
-	p.ca = ca
-	p.binHandler = h
-	p.mitmHosts = make(map[string]bool, len(hosts))
+	p.mitm = &mitm{ca: ca, hosts: make(map[string]bool, len(hosts)), intercept: intercept}
 	for _, host := range hosts {
-		p.mitmHosts[host] = true
+		p.mitm.hosts[host] = true
 	}
 	return ca.CertPEM(), nil
 }
@@ -113,9 +110,17 @@ func (p *Proxy) Start(port int) (addr string, stop func() error, err error) {
 	if err != nil {
 		return "", nil, err
 	}
+	stopMITM := func() error { return nil }
+	if p.mitm != nil {
+		if stopMITM, err = p.startMITM(); err != nil {
+			_ = ln.Close()
+			return "", nil, err
+		}
+	}
 	srv := &http.Server{Handler: p}
 	go func() { _ = srv.Serve(ln) }()
-	return ln.Addr().String(), srv.Close, nil
+	stop = func() error { return errors.Join(srv.Close(), stopMITM()) }
+	return ln.Addr().String(), stop, nil
 }
 
 // Counts returns how many requests were served locally versus passed upstream.

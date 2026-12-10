@@ -1,78 +1,88 @@
 package proxy
 
 import (
-	"bufio"
-	"bytes"
 	"crypto/tls"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"time"
 )
 
-// handleConnect serves an HTTP CONNECT: for a host we intercept it terminates
-// TLS and answers from the bin handler; otherwise it opens a plain byte tunnel
-// to the real host.
+// Interceptor answers a request to an intercepted host and reports whether it
+// did. A request it does not answer must be left untouched, body included: the
+// proxy then sends it on to the real host.
+type Interceptor func(w http.ResponseWriter, r *http.Request) bool
+
+// mitm is the TLS interception state: a loopback HTTPS server that holds the
+// forged certificates, and the hosts whose CONNECTs are tunnelled to it rather
+// than to the real host.
+type mitm struct {
+	ca        *certAuthority
+	hosts     map[string]bool
+	intercept Interceptor
+	addr      string
+}
+
+// startMITM serves the interception handler over TLS on a loopback port.
+func (p *Proxy) startMITM() (stop func() error, err error) {
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", p.mitm.ca.tlsConfig())
+	if err != nil {
+		return nil, err
+	}
+	p.mitm.addr = ln.Addr().String()
+	forward := &httputil.ReverseProxy{
+		Transport: p.direct,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(&url.URL{Scheme: "https", Host: pr.In.Host})
+			pr.Out.Host = pr.In.Host
+		},
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p.mitm.intercept(w, r) {
+			p.local.Add(1)
+			p.logf("local    https://%s%s", r.Host, r.URL.Path)
+			return
+		}
+		p.upstream.Add(1)
+		p.logf("upstream https://%s%s", r.Host, r.URL.Path)
+		forward.ServeHTTP(w, r)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	return srv.Close, nil
+}
+
+// handleConnect serves an HTTP CONNECT, which only reaches us when the child was
+// given https_proxy for TLS interception. An intercepted host is tunnelled to
+// the loopback HTTPS server, any other to the real host.
 func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
-	hostport := r.Host
-	hostname := hostport
-	if h, _, err := net.SplitHostPort(hostport); err == nil {
+	if p.mitm == nil {
+		http.Error(w, "CONNECT not supported", http.StatusMethodNotAllowed)
+		return
+	}
+	target := r.Host
+	hostname := target
+	if h, _, err := net.SplitHostPort(target); err == nil {
 		hostname = h
+	}
+	intercepted := p.mitm.hosts[hostname]
+	if intercepted {
+		target = p.mitm.addr
 	}
 	hj, ok := w.(http.Hijacker)
 	if !ok {
 		http.Error(w, "proxy: connection hijacking unsupported", http.StatusInternalServerError)
 		return
 	}
-	conn, _, err := hj.Hijack()
+	client, _, err := hj.Hijack()
 	if err != nil {
 		return
 	}
-	if p.ca != nil && p.mitmHosts[hostname] {
-		p.interceptTLS(conn, hostname)
-		return
-	}
-	p.tunnel(conn, hostport)
-}
-
-func (p *Proxy) interceptTLS(conn net.Conn, hostname string) {
-	defer conn.Close()
-	if _, err := conn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); err != nil {
-		return
-	}
-	tlsConn := tls.Server(conn, p.ca.tlsConfig())
-	if err := tlsConn.Handshake(); err != nil {
-		p.logf("mitm handshake %s: %v", hostname, err)
-		return
-	}
-	br := bufio.NewReader(tlsConn)
-	for {
-		req, err := http.ReadRequest(br)
-		if err != nil {
-			return
-		}
-		if req.Body != nil {
-			_, _ = io.Copy(io.Discard, req.Body)
-			req.Body.Close()
-		}
-		rw := &bufResponseWriter{header: http.Header{}}
-		p.binHandler.ServeHTTP(rw, req)
-		p.local.Add(1)
-		p.logf("mitm     %s%s", hostname, req.URL.Path)
-		if err := rw.writeTo(tlsConn); err != nil {
-			return
-		}
-		if req.Close {
-			return
-		}
-	}
-}
-
-func (p *Proxy) tunnel(client net.Conn, hostport string) {
 	defer client.Close()
-	server, err := net.DialTimeout("tcp", hostport, 20*time.Second)
+	server, err := net.DialTimeout("tcp", target, 20*time.Second)
 	if err != nil {
+		p.logf("tunnel error %s: %v", r.Host, err)
 		_, _ = client.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
 		return
 	}
@@ -80,53 +90,12 @@ func (p *Proxy) tunnel(client net.Conn, hostport string) {
 	if _, err := client.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); err != nil {
 		return
 	}
-	p.upstream.Add(1)
+	if !intercepted {
+		p.upstream.Add(1)
+		p.logf("tunnel   %s", r.Host)
+	}
 	done := make(chan struct{}, 2)
 	go func() { _, _ = io.Copy(server, client); done <- struct{}{} }()
 	go func() { _, _ = io.Copy(client, server); done <- struct{}{} }()
 	<-done
-}
-
-// bufResponseWriter buffers a handler's response and writes it as one HTTP/1.1
-// message with an explicit Content-Length, so the intercepted connection stays
-// usable for keep-alive.
-type bufResponseWriter struct {
-	header      http.Header
-	status      int
-	body        bytes.Buffer
-	wroteHeader bool
-}
-
-func (w *bufResponseWriter) Header() http.Header { return w.header }
-
-func (w *bufResponseWriter) WriteHeader(status int) {
-	if !w.wroteHeader {
-		w.status = status
-		w.wroteHeader = true
-	}
-}
-
-func (w *bufResponseWriter) Write(b []byte) (int, error) {
-	if !w.wroteHeader {
-		w.WriteHeader(http.StatusOK)
-	}
-	return w.body.Write(b)
-}
-
-func (w *bufResponseWriter) writeTo(conn net.Conn) error {
-	if !w.wroteHeader {
-		w.WriteHeader(http.StatusOK)
-	}
-	var out bytes.Buffer
-	fmt.Fprintf(&out, "HTTP/1.1 %d %s\r\n", w.status, http.StatusText(w.status))
-	w.header.Set("Content-Length", fmt.Sprintf("%d", w.body.Len()))
-	if w.header.Get("Content-Type") == "" {
-		w.header.Set("Content-Type", "application/octet-stream")
-	}
-	w.header.Set("Connection", "keep-alive")
-	_ = w.header.Write(&out)
-	out.WriteString("\r\n")
-	out.Write(w.body.Bytes())
-	_, err := conn.Write(out.Bytes())
-	return err
 }

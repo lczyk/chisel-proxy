@@ -69,8 +69,6 @@ func runCut(args []string) int {
 		return 1
 	}
 
-	// Bin packages: pair each to its "bin-" slice and compute the channel track
-	// chisel will resolve.
 	if len(bins) > 0 {
 		// The bin path trusts our interception CA via SSL_CERT_FILE: always
 		// honoured on Linux, and on macOS only by a chisel built with Go 1.27+.
@@ -79,32 +77,17 @@ func runCut(args []string) int {
 			errf(err)
 			return 1
 		}
-		// chisel supports bin packages only from format v3; follow that.
-		format, err := release.FormatVersion(releaseDir)
-		if err != nil {
-			errf(fmt.Errorf("cannot read chisel.yaml format from %s: %w", releaseDir, err))
-			return 1
-		}
-		if format < 3 {
-			errf(fmt.Errorf("bin injection requires a format v3+ chisel.yaml; %s is format v%d (chisel supports bins only from v3)", releaseDir, format))
-			return 1
-		}
-		releaseName, err := release.ReleaseName(releaseDir)
-		if err != nil {
-			errf(fmt.Errorf("cannot read release name from %s/chisel.yaml: %w", releaseDir, err))
-			return 1
-		}
-		if err := assignBinTracks(bins, sliceFiles, releaseName); err != nil {
-			errf(err)
-			return 1
-		}
 	}
 
 	px := proxy.New(archive, log.New(os.Stderr, "[proxy] ", 0))
 	var caFile string
 	if len(bins) > 0 {
-		store := bin.NewStore(bins)
-		caPEM, err := px.EnableMITM(store.Hosts(), store.Handler())
+		store, err := bin.NewStore(bins)
+		if err != nil {
+			errf(err)
+			return 1
+		}
+		caPEM, err := px.EnableMITM(store.Hosts(), store.Serve)
 		if err != nil {
 			errf(err)
 			return 1
@@ -188,45 +171,6 @@ func runCut(args []string) int {
 		return 1
 	}
 	return 0
-}
-
-// assignBinTracks pairs each bin to its bin- slice (matched by realname), sets
-// the channel track chisel will request ("<default-track>-<release>", risk
-// "stable"), and cross-checks that every bin has a slice and every bin slice has
-// a payload.
-func assignBinTracks(bins []*bin.Bin, sliceFiles []string, releaseName string) error {
-	// index bin slice definitions by realname
-	sdfTrack := map[string]string{}
-	for _, sf := range sliceFiles {
-		meta, err := bin.ReadSDFMeta(sf)
-		if err != nil {
-			continue
-		}
-		if !strings.HasPrefix(meta.Package, "bin-") {
-			continue
-		}
-		if meta.DefaultTrack == "" {
-			return fmt.Errorf("bin slice %s (%s) has no default-track", sf, meta.Package)
-		}
-		sdfTrack[bin.RealName(meta.Package)] = meta.DefaultTrack
-	}
-
-	have := map[string]bool{}
-	for _, b := range bins {
-		dt, ok := sdfTrack[b.Name]
-		if !ok {
-			return fmt.Errorf("bin %q has no matching slice (expected a bin-%s.yaml with 'package: bin-%s')", b.Name, b.Name, b.Name)
-		}
-		b.Track = dt + "-" + releaseName
-		b.Risk = "stable"
-		have[b.Name] = true
-	}
-	for rn := range sdfTrack {
-		if !have[rn] {
-			return fmt.Errorf("bin slice for %q has no payload among the inputs (pass bin-%s/ or %s.tar.xz)", rn, rn, rn)
-		}
-	}
-	return nil
 }
 
 // writeCABundle writes the system CA bundle (so real TLS still verifies)

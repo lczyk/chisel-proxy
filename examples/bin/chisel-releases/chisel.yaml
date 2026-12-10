@@ -13,6 +13,12 @@ archives:
     priority: 10
     public-keys: [ubuntu-archive-key-2018]
 
+stores:
+  bin:
+    kind: bin
+    version: "24.04"
+    default-prefix: bin-
+
 public-keys:
   ubuntu-archive-key-2018:
     id: "871920D1991BC93C"

@@ -23,7 +23,7 @@ func TestBuildInputsClassifies(t *testing.T) {
 	assert.NoError(t, os.WriteFile(filepath.Join(binDir, "usr", "bin", "alpha"), []byte("x"), 0755))
 
 	// a prebuilt bin tarball
-	tarxz := filepath.Join(dir, "beta.tar.xz")
+	tarxz := filepath.Join(dir, "bin-beta.TAR.XZ")
 	assert.NoError(t, os.WriteFile(tarxz, []byte("not-really-xz-but-fine-for-classification"), 0644))
 
 	// a slice
@@ -55,11 +55,4 @@ func TestBuildInputsRejectsUnknownExtension(t *testing.T) {
 	assert.NoError(t, os.WriteFile(f, []byte("x"), 0644))
 	_, _, _, err := buildInputs([]string{f}, deb.Defaults{})
 	assert.Error(t, err, assert.AnyError)
-}
-
-func TestBinRealName(t *testing.T) {
-	assert.Equal(t, binRealName("bin-foo"), "foo")
-	assert.Equal(t, binRealName("foo.tar.xz"), "foo")
-	assert.Equal(t, binRealName("bin-foo.tar.xz"), "foo")
-	assert.Equal(t, binRealName("demo"), "demo")
 }

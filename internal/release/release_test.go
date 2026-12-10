@@ -192,31 +192,26 @@ func TestChoosePriorityShiftsForPositiveSlot(t *testing.T) {
 	assert.Equal(t, mapValue(archives.Content[1], "priority").Value, "2")
 }
 
-func TestFormatVersion(t *testing.T) {
+func TestSliceTarget(t *testing.T) {
 	dir := t.TempDir()
-	write := func(s string) {
-		assert.NoError(t, os.WriteFile(filepath.Join(dir, "chisel.yaml"), []byte(s), 0644))
+	write := func(name, s string) string {
+		p := filepath.Join(dir, name)
+		assert.NoError(t, os.WriteFile(p, []byte(s), 0644))
+		return p
 	}
-	write("format: v3\nrelease: ubuntu-24.04\n")
-	n, err := FormatVersion(dir)
-	assert.NoError(t, err)
-	assert.Equal(t, n, 3)
+	deb := write("demo.yaml", "package: demo\n")
+	store := write("bin-demo.yaml", "package: demo\nstore: bin\ndefault-track: \"1.0\"\n")
 
-	write("format: v1\n")
-	n, err = FormatVersion(dir)
-	assert.NoError(t, err)
-	assert.Equal(t, n, 1)
+	for _, c := range []struct{ path, format, want string }{
+		{deb, "v3", "slices/demo.yaml"},
+		{store, "v3", "bin-slices/demo.yaml"},
+		{store, "v4", "slices/demo.yaml"},
+	} {
+		got, err := sliceTarget(c.path, c.format)
+		assert.NoError(t, err)
+		assert.Equal(t, filepath.ToSlash(got), c.want)
+	}
 
-	write("archives: {}\n")
-	_, err = FormatVersion(dir)
+	_, err := sliceTarget(write("bad.yaml", "package: ../x\nstore: bin\n"), "v3")
 	assert.Error(t, err, assert.AnyError)
-}
-
-func TestReleaseName(t *testing.T) {
-	dir := t.TempDir()
-	assert.NoError(t, os.WriteFile(filepath.Join(dir, "chisel.yaml"),
-		[]byte("format: v3\nrelease: ubuntu-24.04\n"), 0644))
-	r, err := ReleaseName(dir)
-	assert.NoError(t, err)
-	assert.Equal(t, r, "ubuntu-24.04")
 }

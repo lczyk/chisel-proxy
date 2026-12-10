@@ -10,7 +10,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -28,7 +27,7 @@ const (
 // Inject copies the chisel-releases checkout at src into a fresh temp directory,
 // adds the proxy archive (with the ephemeral public key inline) to that copy's
 // chisel.yaml, and splices each slice-definition file in slicePaths into the
-// copy's slices/ directory (by basename, overwriting). It returns the copy's
+// copy (overwriting; see sliceTarget for where). It returns the copy's
 // path and a cleanup function. If version is "" it is taken from an existing
 // archive entry. The user's checkout is never modified.
 func Inject(src string, a *apt.Archive, signer *sign.Signer, version string, slicePaths []string) (dir string, cleanup func() error, err error) {
@@ -64,8 +63,16 @@ func Inject(src string, a *apt.Archive, signer *sign.Signer, version string, sli
 		_ = cleanup()
 		return "", nil, err
 	}
+	var head struct {
+		Format string `yaml:"format"`
+	}
+	_ = yaml.Unmarshal(raw, &head)
 	for _, sp := range slicePaths {
-		if err := copyFile(sp, filepath.Join(slicesDir, filepath.Base(sp)), 0644); err != nil {
+		target, err := sliceTarget(sp, head.Format)
+		if err == nil {
+			err = copyFile(sp, filepath.Join(tmp, target), 0644)
+		}
+		if err != nil {
 			_ = cleanup()
 			return "", nil, fmt.Errorf("cannot splice slice %s: %w", sp, err)
 		}
@@ -192,44 +199,34 @@ func firstArchiveVersion(archives *yaml.Node) string {
 	return ""
 }
 
-// ReleaseName returns the top-level `release:` field of the checkout's
-// chisel.yaml, which chisel uses to build the bin channel track. Empty if the
-// field is absent (formats before bins).
-func ReleaseName(dir string) (string, error) {
-	b, err := os.ReadFile(filepath.Join(dir, "chisel.yaml"))
+// sliceTarget returns where, relative to the release root, a slice-definition
+// file belongs. A file with a `store:` field describes a store package: chisel
+// reads those from bin-slices/ in format v3 and from slices/ in later formats,
+// and wants the file named after its `package:` field. Any other file goes to
+// slices/ under its own name.
+func sliceTarget(path, format string) (string, error) {
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
 	}
-	var doc struct {
-		Release string `yaml:"release"`
+	var meta struct {
+		Package string `yaml:"package"`
+		Store   string `yaml:"store"`
 	}
-	if err := yaml.Unmarshal(b, &doc); err != nil {
+	if err := yaml.Unmarshal(b, &meta); err != nil {
 		return "", err
 	}
-	return doc.Release, nil
-}
-
-// FormatVersion returns the numeric chisel.yaml format version (e.g. 3 for
-// "v3"). chisel supports bin packages only from format v3.
-func FormatVersion(dir string) (int, error) {
-	b, err := os.ReadFile(filepath.Join(dir, "chisel.yaml"))
-	if err != nil {
-		return 0, err
+	if meta.Store == "" {
+		return filepath.Join("slices", filepath.Base(path)), nil
 	}
-	var doc struct {
-		Format string `yaml:"format"`
+	if meta.Package == "" || meta.Package != filepath.Base(meta.Package) {
+		return "", fmt.Errorf("store slice has no usable 'package' field (%q)", meta.Package)
 	}
-	if err := yaml.Unmarshal(b, &doc); err != nil {
-		return 0, err
+	dir := "slices"
+	if format == "v3" {
+		dir = "bin-slices"
 	}
-	if !strings.HasPrefix(doc.Format, "v") {
-		return 0, fmt.Errorf("chisel.yaml: unexpected format %q", doc.Format)
-	}
-	n, err := strconv.Atoi(strings.TrimPrefix(doc.Format, "v"))
-	if err != nil {
-		return 0, fmt.Errorf("chisel.yaml: unexpected format %q", doc.Format)
-	}
-	return n, nil
+	return filepath.Join(dir, meta.Package+".yaml"), nil
 }
 
 // RenderBlocks renders the archives: and public-keys: entries as pasteable YAML

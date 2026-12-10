@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/lczyk/assert"
@@ -48,33 +50,56 @@ func TestFromDirTarXZRoundTrip(t *testing.T) {
 	assert.That(t, found, "tarball missing ./usr/bin/demo-hello")
 }
 
-func TestStoreServesInfoAndDownload(t *testing.T) {
+func TestStoreServesResolveAndDownload(t *testing.T) {
 	b := &Bin{
 		Name: "demo-hello", Version: "1.0", Arch: "amd64",
-		Track: "1.0-ubuntu-24.04", Risk: "stable",
 		TarXZ: []byte("xzbytes"), SHA3384: "deadbeef", Size: 7,
 	}
-	h := NewStore([]*Bin{b}).Handler()
+	s, err := NewStore([]*Bin{b})
+	assert.NoError(t, err)
 
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("GET", "https://api.staging.snapcraft.io/v2/bins/info/demo-hello?fields=x", nil))
-	assert.Equal(t, rec.Code, 200)
-	var resp infoResponse
-	assert.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	assert.Len(t, resp.ChannelMap, 1)
-	e := resp.ChannelMap[0]
-	assert.Equal(t, e.Channel.Track, "1.0-ubuntu-24.04")
-	assert.Equal(t, e.Channel.Risk, "stable")
-	assert.Equal(t, e.Channel.Platform.Architecture, "amd64")
-	assert.Equal(t, e.Revision.Download.SHA3384, "deadbeef")
-	assert.ContainsString(t, e.Revision.Download.URL, "https://storage.snapcraftcontent.com/")
+	resolve := func(host, name string) (*httptest.ResponseRecorder, *http.Request, bool) {
+		body := `{"packages":[{"instance-key":"k","namespace":"bin","name":"` + name +
+			`","channel":"1.0/stable","os":"ubuntu-24.04","architecture":"amd64"}]}`
+		req := httptest.NewRequest("POST", "https://"+host+"/v2/revisions/resolve", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		return rec, req, s.Serve(rec, req)
+	}
 
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("GET", "https://storage.snapcraftcontent.com/chisel-proxy/demo-hello.tar.xz", nil))
-	assert.Equal(t, rec.Code, 200)
-	assert.EqualArrays(t, rec.Body.Bytes(), b.TarXZ)
+	// The download is offered on whichever host was asked: chisel refuses any
+	// other.
+	for _, host := range s.Hosts() {
+		rec, _, ok := resolve(host, "demo-hello")
+		assert.That(t, ok, "resolve not answered")
+		var resp resolveResponse
+		assert.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Len(t, resp.PackageResults, 1)
+		r := resp.PackageResults[0]
+		assert.Equal(t, r.InstanceKey, "k")
+		assert.Equal(t, r.Status, "ok")
+		assert.Equal(t, r.Result.Revision.Version, "1.0")
+		assert.Equal(t, r.Result.Revision.Download.SHA3384, "deadbeef")
+		url := r.Result.Revision.Download.URL
+		assert.ContainsString(t, url, "https://"+host+"/")
 
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("GET", "https://api.staging.snapcraft.io/v2/bins/info/nope", nil))
-	assert.Equal(t, rec.Code, 404)
+		rec = httptest.NewRecorder()
+		assert.That(t, s.Serve(rec, httptest.NewRequest("GET", url, nil)), "download not answered")
+		assert.EqualArrays(t, rec.Body.Bytes(), b.TarXZ)
+	}
+
+	// A package that is not ours is left for the real store, body intact.
+	rec, req, ok := resolve(APIHost, "nope")
+	assert.That(t, !ok, "foreign resolve answered")
+	assert.Equal(t, rec.Body.Len(), 0)
+	left, err := io.ReadAll(req.Body)
+	assert.NoError(t, err)
+	assert.ContainsString(t, string(left), `"name":"nope"`)
+
+	assert.That(t, !s.Serve(httptest.NewRecorder(),
+		httptest.NewRequest("GET", "https://"+APIHost+"/api/v1/bins/download/nope.bin", nil)), "foreign download answered")
+}
+
+func TestStoreRejectsDuplicateBins(t *testing.T) {
+	_, err := NewStore([]*Bin{{Name: "a"}, {Name: "a"}})
+	assert.Error(t, err, assert.AnyError)
 }

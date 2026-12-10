@@ -130,59 +130,50 @@ func buildInputs(paths []string, def deb.Defaults) (pkgs []*deb.Package, bins []
 	if len(paths) == 0 {
 		return nil, nil, nil, fmt.Errorf("no inputs given")
 	}
-	binDef := func(base string) bin.Defaults {
-		return bin.Defaults{Name: binRealName(base), Arch: def.Arch, Version: def.Version}
+	binDef := func(name string) bin.Defaults {
+		return bin.Defaults{Name: strings.TrimPrefix(name, "bin-"), Arch: def.Arch, Version: def.Version}
 	}
 	for _, p := range paths {
 		fi, err := os.Stat(p)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		base := filepath.Base(p)
-		if fi.IsDir() {
-			if strings.HasPrefix(base, "bin-") {
-				b, err := bin.FromDir(p, binDef(base))
-				if err != nil {
-					return nil, nil, nil, err
-				}
-				bins = append(bins, b)
-			} else {
-				pkg, err := deb.FromDir(p, def)
-				if err != nil {
-					return nil, nil, nil, err
-				}
-				pkgs = append(pkgs, pkg)
-			}
-			continue
-		}
+		base := filepath.Base(filepath.Clean(p))
+		lower := strings.ToLower(base)
 		switch {
-		case strings.HasSuffix(base, ".deb"):
+		case fi.IsDir() && strings.HasPrefix(base, "bin-"):
+			b, err := bin.FromDir(p, binDef(base))
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			bins = append(bins, b)
+		case fi.IsDir():
+			pkg, err := deb.FromDir(p, def)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			pkgs = append(pkgs, pkg)
+		case strings.HasSuffix(lower, ".deb"):
 			pkg, err := deb.FromFile(p)
 			if err != nil {
 				return nil, nil, nil, err
 			}
 			pkgs = append(pkgs, pkg)
-		case strings.HasSuffix(base, ".tar.xz"):
-			b, err := bin.FromTarXZ(p, binDef(base))
+		case strings.HasSuffix(lower, ".tar.xz"):
+			b, err := bin.FromTarXZ(p, binDef(base[:len(base)-len(".tar.xz")]))
 			if err != nil {
 				return nil, nil, nil, err
 			}
 			bins = append(bins, b)
-		case strings.HasSuffix(base, ".yaml"), strings.HasSuffix(base, ".yml"):
+		case strings.HasSuffix(lower, ".yaml"), strings.HasSuffix(lower, ".yml"):
 			slices = append(slices, p)
-		case strings.HasSuffix(base, ".tar.gz"):
+		case strings.HasSuffix(lower, ".tar.gz"):
 			return nil, nil, nil, fmt.Errorf("%s: chisel bins are .tar.xz, not .tar.gz", p)
 		default:
 			return nil, nil, nil, fmt.Errorf("%s: not a .deb, .tar.xz, .yaml, or a directory", p)
 		}
 	}
 	return pkgs, bins, slices, nil
-}
-
-// binRealName strips the bin- prefix and any .tar.xz suffix from a payload
-// basename to get the store realname (e.g. "bin-foo" or "foo.tar.xz" -> "foo").
-func binRealName(base string) string {
-	return strings.TrimPrefix(strings.TrimSuffix(base, ".tar.xz"), "bin-")
 }
 
 func resolveArch(a string) (string, error) {
@@ -214,9 +205,10 @@ each positional is one of:
   <name>.tar.xz  a prebuilt bin tarball, served as-is (cut only)
   <slice.yaml>   a slice definition, spliced into the release checkout (cut only)
 
-a bin package is served to chisel over a TLS-intercepted snap store and needs a
-matching bin-<name>.yaml slice among the inputs and a format v3+ release. works
-on Linux, and on macOS with a chisel built with Go 1.27+ (SSL_CERT_FILE).
+a bin package is served to chisel as store package <name> over a TLS-intercepted
+snap store. a slice definition with a 'store:' field goes where chisel reads
+store slices from (bin-slices/ in a format v3 release). works on Linux, and on
+macOS with a chisel built with Go 1.27+ (SSL_CERT_FILE).
 
 flags:
   --release <dir>   chisel-releases checkout to inject into (cut; default ".")

@@ -1,4 +1,6 @@
-package: bin-demo-hello
+package: demo-hello
+
+store: bin
 
 default-track: "1.0"
 

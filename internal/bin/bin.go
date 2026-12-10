@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/ulikunitz/xz"
-	"gopkg.in/yaml.v3"
 
 	"github.com/lczyk/chisel-proxy/internal/deb"
 )
@@ -30,8 +29,6 @@ type Bin struct {
 	Name    string   // realname, e.g. "demo-hello" (the "bin-" stripped name)
 	Version string   // upstream version string
 	Arch    string   // Debian architecture
-	Track   string   // channel track chisel will request (e.g. "1.0-ubuntu-24.04")
-	Risk    string   // channel risk chisel will request (chisel hardcodes "stable")
 	Files   []string // absolute install paths in the tarball
 	TarXZ   []byte   // the xz-compressed tar payload
 	SHA3384 string   // lowercase-hex SHA3-384 of TarXZ
@@ -95,7 +92,7 @@ func FromTarXZ(path string, def Defaults) (*Bin, error) {
 	}
 	name := def.Name
 	if name == "" {
-		name = strings.TrimPrefix(strings.TrimSuffix(filepath.Base(path), ".tar.xz"), "bin-")
+		name = strings.TrimSuffix(filepath.Base(path), ".tar.xz")
 	}
 	version := def.Version
 	if version == "" {
@@ -188,26 +185,3 @@ func buildTarXZ(dir string) ([]byte, []string, error) {
 	sort.Strings(files)
 	return buf.Bytes(), files, nil
 }
-
-// SDFMeta is the subset of a slice-definition file the bin path needs.
-type SDFMeta struct {
-	Package      string `yaml:"package"`
-	DefaultTrack string `yaml:"default-track"`
-}
-
-// ReadSDFMeta parses a slice-definition file for its package name and
-// default-track.
-func ReadSDFMeta(path string) (SDFMeta, error) {
-	var m SDFMeta
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return m, err
-	}
-	if err := yaml.Unmarshal(b, &m); err != nil {
-		return m, fmt.Errorf("%s: %w", path, err)
-	}
-	return m, nil
-}
-
-// RealName strips the mandatory "bin-" prefix from a bin package name.
-func RealName(pkg string) string { return strings.TrimPrefix(pkg, "bin-") }
