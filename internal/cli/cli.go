@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -123,22 +124,48 @@ func parseArgs(args []string, forward bool) (f flags, pos, fwd []string, err err
 	return f, pos, fwd, nil
 }
 
+// pkgNameExp is a Debian package name, as policy 5.6.1 defines it.
+var pkgNameExp = regexp.MustCompile(`^[a-z0-9][a-z0-9+.-]+$`)
+
+// splitNamedDir splits a <name>=<dir> input. A path that exists is never split,
+// so a directory with '=' in its name still works as a plain input.
+func splitNamedDir(p string) (name, dir string, ok bool) {
+	if _, err := os.Lstat(p); err == nil {
+		return "", p, false
+	}
+	name, dir, ok = strings.Cut(p, "=")
+	if !ok || !pkgNameExp.MatchString(name) {
+		return "", p, false
+	}
+	return name, dir, true
+}
+
 // buildInputs classifies each path by kind: a directory is packed into a
-// package, a .deb file is read as a package, and a .yaml/.yml file is a slice
-// definition to splice into the release (chisel verbs only).
+// package, named by a <name>= prefix if it has one, a .deb file is read as a
+// package, and a .yaml/.yml file is a slice definition to splice into the
+// release (chisel verbs only).
 func buildInputs(paths []string, def deb.Defaults) (pkgs []*deb.Package, slices []string, err error) {
 	if len(paths) == 0 {
 		return nil, nil, fmt.Errorf("no inputs given")
 	}
 	for _, p := range paths {
+		name, p, named := splitNamedDir(p)
 		fi, err := os.Stat(p)
 		if err != nil {
 			return nil, nil, err
 		}
+		if named && !fi.IsDir() {
+			return nil, nil, fmt.Errorf("%s=%s: only a directory takes a package name", name, p)
+		}
 		if fi.IsDir() {
-			pkg, err := deb.FromDir(p, def)
+			d := def
+			d.Name = name
+			pkg, err := deb.FromDir(p, d)
 			if err != nil {
 				return nil, nil, err
+			}
+			if named && pkg.Name != name {
+				return nil, nil, fmt.Errorf("%s=%s: DEBIAN/control names the package %s", name, p, pkg.Name)
 			}
 			pkgs = append(pkgs, pkg)
 			continue
@@ -189,14 +216,15 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `chisel-proxy - serve your own .debs to chisel, no upload needed
 
 usage:
-  chisel-proxy cut   [flags] <deb|dir|slice.yaml>... -- <chisel cut args>
-  chisel-proxy info  [flags] <deb|dir|slice.yaml>... -- <chisel info args>
-  chisel-proxy serve [flags] <deb|dir>...
+  chisel-proxy cut   [flags] <deb|dir|name=dir|slice.yaml>... -- <chisel cut args>
+  chisel-proxy info  [flags] <deb|dir|name=dir|slice.yaml>... -- <chisel info args>
+  chisel-proxy serve [flags] <deb|dir|name=dir>...
   chisel-proxy version
 
 each positional is one of:
   <deb>         a .deb file, served as-is
   <dir>         a directory, packed into a .deb (honouring DEBIAN/control if present)
+  <name>=<dir>  the same, as package <name> rather than the directory's base name
   <slice.yaml>  a package slices file, spliced into the release checkout (cut, info)
 
 flags:

@@ -30,3 +30,41 @@ func TestBuildInputsRejectsUnknownExtension(t *testing.T) {
 	_, _, err := buildInputs([]string{f}, deb.Defaults{})
 	assert.Error(t, err, assert.AnyError)
 }
+
+func TestBuildInputsNamedDir(t *testing.T) {
+	dir := t.TempDir()
+	pkgDir := filepath.Join(dir, "rootfs1")
+	assert.NoError(t, os.MkdirAll(filepath.Join(pkgDir, "etc"), 0755))
+	assert.NoError(t, os.WriteFile(filepath.Join(pkgDir, "etc", "x"), []byte("x"), 0644))
+
+	pkgs, _, err := buildInputs([]string{"rootfs=" + pkgDir}, deb.Defaults{Arch: "amd64"})
+	assert.NoError(t, err)
+	assert.Len(t, pkgs, 1)
+	assert.Equal(t, pkgs[0].Name, "rootfs")
+
+	// A path that exists is taken whole, '=' and all.
+	eqDir := filepath.Join(dir, "a=b")
+	assert.NoError(t, os.MkdirAll(eqDir, 0755))
+	pkgs, _, err = buildInputs([]string{eqDir}, deb.Defaults{Arch: "amd64"})
+	assert.NoError(t, err)
+	assert.Equal(t, pkgs[0].Name, "a=b")
+}
+
+func TestBuildInputsNamedDirRefuses(t *testing.T) {
+	dir := t.TempDir()
+	sliceFile := filepath.Join(dir, "x.yaml")
+	assert.NoError(t, os.WriteFile(sliceFile, []byte("package: x\n"), 0644))
+	ctl := filepath.Join(dir, "p")
+	assert.NoError(t, os.MkdirAll(filepath.Join(ctl, "DEBIAN"), 0755))
+	assert.NoError(t, os.WriteFile(filepath.Join(ctl, "DEBIAN", "control"), []byte("Package: other\n"), 0644))
+
+	for _, in := range []string{
+		"rootfs=" + sliceFile,     // not a directory
+		"rootfs=" + ctl,           // DEBIAN/control disagrees
+		"rootfs=" + dir + "/nope", // missing
+		"Bad_Name=" + ctl,         // not a package name, so a missing path
+	} {
+		_, _, err := buildInputs([]string{in}, deb.Defaults{Arch: "amd64"})
+		assert.That(t, err != nil, in+": want an error")
+	}
+}
