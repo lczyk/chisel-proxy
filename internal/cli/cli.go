@@ -46,6 +46,7 @@ type flags struct {
 	arch    string
 	version string
 	release string
+	key     string
 	keep    bool
 }
 
@@ -102,6 +103,10 @@ func parseArgs(args []string, forward bool) (f flags, pos, fwd []string, err err
 				}
 			case "release":
 				if f.release, err = need(); err != nil {
+					return f, nil, nil, err
+				}
+			case "key":
+				if f.key, err = need(); err != nil {
 					return f, nil, nil, err
 				}
 			case "keep":
@@ -200,6 +205,7 @@ flags:
   --name <s>        suite/component/archive name (default "chisel-proxy")
   --arch <a>        Debian architecture (cut, serve; default: infer from host)
   --version <v>     packed-deb version / archive version (default "0.0.0" / from release)
+  --key <file>      sign with the key in <file>, written there first if missing
   --keep            keep the temp release copy and cache dir (cut, info)
 
 cut and info run "chisel <verb> --release <temp-copy> <your args>" with

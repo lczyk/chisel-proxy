@@ -39,7 +39,7 @@ func runServe(args []string) int {
 		return 2
 	}
 
-	archive, err := apt.New(name, arch, pkgs)
+	archive, err := newArchive(name, arch, pkgs, f.key)
 	if err != nil {
 		errf(err)
 		return 1

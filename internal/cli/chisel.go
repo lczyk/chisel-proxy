@@ -9,7 +9,6 @@ import (
 
 	"github.com/lczyk/chisel-proxy/internal/proxy"
 	"github.com/lczyk/chisel-proxy/internal/release"
-	"github.com/lczyk/chisel-proxy/pkg/apt"
 	"github.com/lczyk/chisel-proxy/pkg/deb"
 )
 
@@ -93,7 +92,7 @@ func runChisel(verb string, args []string) int {
 		return 1
 	}
 
-	archive, err := apt.New(name, arch, pkgs)
+	archive, err := newArchive(name, arch, pkgs, f.key)
 	if err != nil {
 		errf(err)
 		return 1
