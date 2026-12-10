@@ -156,3 +156,38 @@ func TestCutForwardsArchOnlyWhenGiven(t *testing.T) {
 		assert.EqualArrays(t, s.argv[3:], tc.want)
 	}
 }
+
+// A caller with no checkout: a named directory, a slices file and a key, run
+// from a directory with no chisel.yaml. Chisel must get a release that holds
+// the proxy archive alone, and nothing may be fetched for it.
+func TestCutWithoutReleaseUsesProxyArchiveAlone(t *testing.T) {
+	tmp := t.TempDir()
+	pkgDir := filepath.Join(tmp, "rootfs")
+	assert.NoError(t, os.MkdirAll(filepath.Join(pkgDir, "x"), 0755))
+	assert.NoError(t, os.WriteFile(filepath.Join(pkgDir, "x", "f"), []byte("x"), 0644))
+	slice := filepath.Join(tmp, "lt.yaml")
+	assert.NoError(t, os.WriteFile(slice, []byte("package: lt\n\narchive: chisel-proxy\n\nslices:\n  all:\n    contents:\n      /x/f:\n"), 0644))
+	key := filepath.Join(tmp, "key")
+	cwd := filepath.Join(tmp, "cwd")
+	assert.NoError(t, os.MkdirAll(cwd, 0755))
+	t.Chdir(cwd)
+
+	script := filepath.Join(tmp, "chisel")
+	assert.NoError(t, os.WriteFile(script, []byte(fakeChisel), 0755))
+	out := filepath.Join(tmp, "out")
+	t.Setenv("CHISEL", script)
+	t.Setenv("FAKE_CHISEL_OUT", out)
+
+	dst := filepath.Join(tmp, "dst")
+	code := Main([]string{"cut", "--key", key, "lt=" + pkgDir, slice, "--", "--root", dst, "lt_all"})
+	assert.Equal(t, code, 3)
+
+	s := readSeen(t, filepath.Join(out, "cut"))
+	assert.EqualArrays(t, s.argv[3:], []string{"--root", dst, "lt_all"})
+	assert.Len(t, s.archives, 1)
+	_, ok := s.archives["chisel-proxy"]
+	assert.That(t, ok, "the proxy archive is missing")
+	assert.ContainsString(t, s.tree, "./slices/lt.yaml")
+	_, err := os.Stat(key)
+	assert.NoError(t, err)
+}
