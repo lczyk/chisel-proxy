@@ -36,11 +36,18 @@ func TestMergeGODEBUG(t *testing.T) {
 	assert.Equal(t, mergeGODEBUG("a=0", "x=1"), "a=0,x=1")
 }
 
-// The test binary itself is built with the current toolchain (1.27+), so on
-// darwin it must pass the gate; this exercises the buildinfo read path.
-func TestCheckBinPlatformAcceptsModernBinary(t *testing.T) {
+// The test binary is built with the running toolchain, so on darwin the gate
+// must follow that toolchain's version; this exercises the buildinfo read path.
+func TestCheckBinPlatformGatesOnToolchain(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("bin path unsupported here")
 	}
-	assert.NoError(t, checkBinPlatform(os.Args[0]))
+	_, minor, ok := parseGoVersion(runtime.Version())
+	assert.That(t, ok, runtime.Version())
+	err := checkBinPlatform(os.Args[0])
+	if runtime.GOOS == "darwin" && minor < minGoMinorDarwin {
+		assert.Error(t, err, assert.AnyError)
+	} else {
+		assert.NoError(t, err)
+	}
 }
