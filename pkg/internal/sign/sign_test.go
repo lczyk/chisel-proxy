@@ -5,6 +5,7 @@ package sign
 import (
 	"bytes"
 	"io"
+	"strconv"
 	"testing"
 
 	"github.com/lczyk/assert"
@@ -94,4 +95,18 @@ func mustArmor(t *testing.T, s *Signer) string {
 	a, err := s.ArmoredPublicKey()
 	assert.NoError(t, err)
 	return a
+}
+
+// Key generation is most of the fixed cost of a small cut. Its time varies a
+// lot from run to run, since it searches for primes, so use a high -count.
+func BenchmarkNew(b *testing.B) {
+	for _, bits := range []int{2048, 3072} {
+		b.Run(strconv.Itoa(bits), func(b *testing.B) {
+			for b.Loop() {
+				if _, err := newWithBits("b", "b@example.invalid", bits); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
