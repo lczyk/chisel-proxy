@@ -26,6 +26,7 @@ each positional before `--` is one of:
 - a `.deb` file, served as-is,
 - a directory, packed into a `.deb` on the fly (honouring `DEBIAN/control` if present and filling in any fields it lacks, else fabricating one),
 - `<name>=<dir>`, a directory packed as package `<name>` rather than under its own base name, e.g. `rootfs=./rootfs1`. a path that exists is never split at its `=`,
+- a `bin-<name>/` directory or a `.tar.xz` file, treated as a bin package (see below),
 - a `.yaml`/`.yml` package slices file, spliced into the release checkout for you.
 
 everything after `--` is forwarded to real `chisel cut` (or `chisel info`, see below). your checkout is never touched: chisel-proxy copies it to a temp dir, injects the archive + public key + your slices there, and points chisel at the copy. a throwaway cache is used per run so every run starts clean, and chisel's exit code is passed through. the `chisel` binary is found on `PATH`, or set `CHISEL=/path/to/chisel`.
@@ -46,7 +47,25 @@ chisel-proxy serve ./demo-hello_1.0_amd64.deb
 
 it prints the `http_proxy` line, the `chisel.yaml` blocks to paste, and a stub slice.
 
-see `example/`.
+## bins
+
+chisel's newer bin packages come from the snap store over HTTPS, not from an apt archive. following chisel's own `bin-` naming convention, a `bin-<name>/` directory (or a prebuilt `<name>.tar.xz`) is treated as the store package `<name>`: chisel-proxy packs it into a `.tar.xz` and serves it by intercepting the snap store's TLS with an ephemeral CA it hands chisel via `SSL_CERT_FILE`. pass its slices file alongside:
+
+```shell
+CHISEL=/path/to/chisel-with-bins chisel-proxy cut --release ./chisel-releases \
+    bin-demo-hello/ demo-hello.yaml -- bin-demo-hello_bins --root ./rootfs
+```
+
+a slices file with a `store:` field is spliced in where chisel reads store slices from: `bin-slices/<package>.yaml` in a format v3 release, `slices/` in later formats. the release has to declare that store in its `chisel.yaml`, as `ubuntu-26.04` does, so this needs a checkout. the slices file can also be in the checkout already.
+
+an injected bin answers for its name on every channel, so `bin-demo-hello_bins@2.0/edge` gets the same payload. a bin that was not injected is fetched from the real store as usual.
+
+no chisel release fetches bins yet. this follows the store client of the [`feat/bin-preview`](https://github.com/upils/chisel/tree/feat/bin-preview) branch of `upils/chisel`: `POST /v2/revisions/resolve` on `api.snapcraft.io`, or on `api.staging.snapcraft.io` with `CHISEL_BIN_STAGING` set. bins work on Linux, and on macOS with a chisel built with Go 1.27+ (its `crypto/x509` honours `SSL_CERT_FILE` there; chisel-proxy checks the binary and refuses older builds).
+
+## examples
+
+- `examples/deb/` -- inject a `.deb`, runs anywhere with `chisel` + network.
+- `examples/bin/` -- inject a bin over the TLS-intercepted snap store (Linux, or macOS with a Go 1.27+ chisel; bins-capable `CHISEL`).
 
 ## without a chisel-releases checkout
 
@@ -82,4 +101,5 @@ go get github.com/lczyk/chisel-proxy/pkg
 make build      # ./bin/chisel-proxy
 make test       # unit tests
 make e2e        # real chisel cut + info through the proxy (needs chisel + network)
+                # CHISEL_PROXY_E2E_BINS=1 adds the bin cut (needs a bins-capable CHISEL)
 ```

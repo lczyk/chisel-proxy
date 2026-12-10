@@ -216,3 +216,34 @@ func TestSyntheticHoldsOnlyTheProxyArchive(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, string(got), "package: demo\n")
 }
+
+func TestStoreSliceTarget(t *testing.T) {
+	const store = "package: demo\nstore: bin\ndefault-track: \"1.0\"\n"
+	for _, c := range []struct{ yaml, format, want string }{
+		{"package: demo\n", "v3", ""},
+		{store, "v3", "bin-slices/demo.yaml"},
+		{store, "v4", "slices/demo.yaml"},
+	} {
+		got, err := storeSliceTarget([]byte(c.yaml), c.format)
+		assert.NoError(t, err)
+		assert.Equal(t, filepath.ToSlash(got), c.want)
+	}
+
+	_, err := storeSliceTarget([]byte("package: ../x\nstore: bin\n"), "v3")
+	assert.Error(t, err, assert.AnyError)
+}
+
+func TestInjectSplicesStoreSliceIntoBinSlices(t *testing.T) {
+	src := t.TempDir()
+	assert.NoError(t, os.WriteFile(filepath.Join(src, "chisel.yaml"),
+		[]byte("format: v3\narchives:\n  ubuntu:\n    version: \"24.04\"\n"), 0644))
+	slice := filepath.Join(t.TempDir(), "any-name.yaml")
+	assert.NoError(t, os.WriteFile(slice, []byte("package: demo\nstore: bin\n"), 0644))
+
+	dir, cleanup, err := Inject(src, testArchive(t), "", []string{slice})
+	assert.NoError(t, err)
+	defer func() { _ = cleanup() }()
+
+	_, err = os.Stat(filepath.Join(dir, "bin-slices", "demo.yaml"))
+	assert.NoError(t, err)
+}

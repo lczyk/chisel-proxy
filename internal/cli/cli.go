@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	chiselproxy "github.com/lczyk/chisel-proxy"
+	"github.com/lczyk/chisel-proxy/internal/bin"
 	"github.com/lczyk/chisel-proxy/pkg/deb"
 	ver "github.com/lczyk/version/go"
 )
@@ -140,50 +141,72 @@ func splitNamedDir(p string) (name, dir string, ok bool) {
 	return name, dir, true
 }
 
-// buildInputs classifies each path by kind: a directory is packed into a
-// package, named by a <name>= prefix if it has one, a .deb file is read as a
-// package, and a .yaml/.yml file is a slice definition to splice into the
-// release (chisel verbs only).
-func buildInputs(paths []string, def deb.Defaults) (pkgs []*deb.Package, slices []string, err error) {
+// buildInputs classifies each path by kind, following chisel's own bin- naming
+// convention:
+//   - a bin-*/ directory        -> packed as a bin package
+//   - any other directory       -> packed as a deb package, named by a <name>=
+//     prefix if it has one
+//   - a .deb file               -> deb package, served as-is
+//   - a .tar.xz file            -> bin package, served as-is
+//   - a .yaml/.yml file         -> slice definition, spliced into the release
+//     (chisel verbs only)
+func buildInputs(paths []string, def deb.Defaults) (pkgs []*deb.Package, bins []*bin.Bin, slices []string, err error) {
 	if len(paths) == 0 {
-		return nil, nil, fmt.Errorf("no inputs given")
+		return nil, nil, nil, fmt.Errorf("no inputs given")
+	}
+	binDef := func(name string) bin.Defaults {
+		return bin.Defaults{Name: strings.TrimPrefix(name, "bin-"), Arch: def.Arch, Version: def.Version}
 	}
 	for _, p := range paths {
 		name, p, named := splitNamedDir(p)
 		fi, err := os.Stat(p)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if named && !fi.IsDir() {
-			return nil, nil, fmt.Errorf("%s=%s: only a directory takes a package name", name, p)
+			return nil, nil, nil, fmt.Errorf("%s=%s: only a directory takes a package name", name, p)
 		}
-		if fi.IsDir() {
+		base := filepath.Base(filepath.Clean(p))
+		lower := strings.ToLower(base)
+		switch {
+		case fi.IsDir() && !named && strings.HasPrefix(base, "bin-"):
+			b, err := bin.FromDir(p, binDef(base))
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			bins = append(bins, b)
+		case fi.IsDir():
 			d := def
 			d.Name = name
 			pkg, err := deb.FromDir(p, d)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			if named && pkg.Name != name {
-				return nil, nil, fmt.Errorf("%s=%s: DEBIAN/control names the package %s", name, p, pkg.Name)
+				return nil, nil, nil, fmt.Errorf("%s=%s: DEBIAN/control names the package %s", name, p, pkg.Name)
 			}
 			pkgs = append(pkgs, pkg)
-			continue
-		}
-		switch strings.ToLower(filepath.Ext(p)) {
-		case ".deb":
+		case strings.HasSuffix(lower, ".deb"):
 			pkg, err := deb.FromFile(p)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			pkgs = append(pkgs, pkg)
-		case ".yaml", ".yml":
+		case strings.HasSuffix(lower, ".tar.xz"):
+			b, err := bin.FromTarXZ(p, binDef(base[:len(base)-len(".tar.xz")]))
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			bins = append(bins, b)
+		case strings.HasSuffix(lower, ".yaml"), strings.HasSuffix(lower, ".yml"):
 			slices = append(slices, p)
+		case strings.HasSuffix(lower, ".tar.gz"):
+			return nil, nil, nil, fmt.Errorf("%s: chisel bins are .tar.xz, not .tar.gz", p)
 		default:
-			return nil, nil, fmt.Errorf("%s: not a .deb, a .yaml slice, or a directory", p)
+			return nil, nil, nil, fmt.Errorf("%s: not a .deb, .tar.xz, .yaml, or a directory", p)
 		}
 	}
-	return pkgs, slices, nil
+	return pkgs, bins, slices, nil
 }
 
 // fileVersion returns the version line of a VERSION file: the first line that
@@ -216,8 +239,8 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `chisel-proxy - serve your own .debs to chisel, no upload needed
 
 usage:
-  chisel-proxy cut   [flags] <deb|dir|name=dir|slice.yaml>... -- <chisel cut args>
-  chisel-proxy info  [flags] <deb|dir|name=dir|slice.yaml>... -- <chisel info args>
+  chisel-proxy cut   [flags] <deb|dir|name=dir|bin|slice.yaml>... -- <chisel cut args>
+  chisel-proxy info  [flags] <deb|dir|name=dir|bin|slice.yaml>... -- <chisel info args>
   chisel-proxy serve [flags] <deb|dir|name=dir>...
   chisel-proxy version
 
@@ -225,7 +248,14 @@ each positional is one of:
   <deb>         a .deb file, served as-is
   <dir>         a directory, packed into a .deb (honouring DEBIAN/control if present)
   <name>=<dir>  the same, as package <name> rather than the directory's base name
+  bin-<name>/   a directory, packed into a bin package (cut, info)
+  <name>.tar.xz a prebuilt bin tarball, served as-is (cut, info)
   <slice.yaml>  a package slices file, spliced into the release checkout (cut, info)
+
+a bin package is served to chisel as store package <name> over a TLS-intercepted
+snap store. a slices file with a 'store:' field goes where chisel reads store
+slices from (bin-slices/ in a format v3 release). works on Linux, and on macOS
+with a chisel built with Go 1.27+ (SSL_CERT_FILE).
 
 flags:
   --release <dir>   chisel-releases checkout to inject into (cut, info; default ".",

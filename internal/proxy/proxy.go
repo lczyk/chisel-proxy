@@ -5,6 +5,7 @@
 package proxy
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -15,13 +16,32 @@ import (
 	"github.com/lczyk/chisel-proxy/pkg/apt"
 )
 
-// Proxy serves one archive and passes everything else through.
+// Proxy serves one archive and passes everything else through. With TLS
+// interception enabled it also answers a set of HTTPS hosts.
 type Proxy struct {
 	archive  *apt.Archive
 	direct   http.RoundTripper
 	logger   *log.Logger
 	local    atomic.Int64
 	upstream atomic.Int64
+
+	mitm *mitm
+}
+
+// EnableMITM turns on TLS interception for the given hosts, offering each of
+// their requests to intercept. Call it before Start. It returns the ephemeral
+// CA certificate in PEM form, which the caller must hand to chisel via
+// SSL_CERT_FILE so the forged certs are trusted.
+func (p *Proxy) EnableMITM(hosts []string, intercept Interceptor) ([]byte, error) {
+	ca, err := newCertAuthority()
+	if err != nil {
+		return nil, err
+	}
+	p.mitm = &mitm{ca: ca, hosts: make(map[string]bool, len(hosts)), intercept: intercept}
+	for _, host := range hosts {
+		p.mitm.hosts[host] = true
+	}
+	return ca.CertPEM(), nil
 }
 
 // New builds a proxy for a. logger may be nil.
@@ -36,8 +56,7 @@ func New(a *apt.Archive, logger *log.Logger) *Proxy {
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodConnect {
-		// https upstream does not use http_proxy, so CONNECT should not reach us.
-		http.Error(w, "CONNECT not supported", http.StatusMethodNotAllowed)
+		p.handleConnect(w, r)
 		return
 	}
 	if p.archive.Match(r.URL.Path) {
@@ -91,9 +110,17 @@ func (p *Proxy) Start(port int) (addr string, stop func() error, err error) {
 	if err != nil {
 		return "", nil, err
 	}
+	stopMITM := func() error { return nil }
+	if p.mitm != nil {
+		if stopMITM, err = p.startMITM(); err != nil {
+			_ = ln.Close()
+			return "", nil, err
+		}
+	}
 	srv := &http.Server{Handler: p}
 	go func() { _ = srv.Serve(ln) }()
-	return ln.Addr().String(), srv.Close, nil
+	stop = func() error { return errors.Join(srv.Close(), stopMITM()) }
+	return ln.Addr().String(), stop, nil
 }
 
 // Counts returns how many requests were served locally versus passed upstream.

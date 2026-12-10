@@ -1,0 +1,10 @@
+package: demo-hello
+
+store: bin
+
+default-track: "1.0"
+
+slices:
+  bins:
+    contents:
+      /usr/bin/demo-hello:
