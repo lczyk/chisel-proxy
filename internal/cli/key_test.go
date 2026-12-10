@@ -37,3 +37,11 @@ func TestKeySignerRefusesBadFile(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, string(b), "not a key\n")
 }
+
+func TestKeySignerRefusesDanglingLink(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "key.asc")
+	assert.NoError(t, os.Symlink(filepath.Join(dir, "gone"), path))
+	_, err := keySigner(path)
+	assert.Error(t, err, assert.AnyError)
+}

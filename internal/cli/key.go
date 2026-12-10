@@ -27,20 +27,12 @@ func newArchive(name, arch string, pkgs []*deb.Package, keyPath string) (*apt.Ar
 // keySigner reads the key at path, or makes one and writes it there if the file
 // is missing. A file that does not parse is an error, never overwritten.
 func keySigner(path string) (*apt.Signer, error) {
-	f, err := os.Open(path)
-	if err == nil {
-		defer f.Close()
-		s, err := apt.ReadSigner(f)
-		if err != nil {
-			return nil, fmt.Errorf("--key %s: %w", path, err)
-		}
-		return s, nil
-	}
+	s, err := readKey(path)
 	if !errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("--key: %w", err)
+		return s, err
 	}
 
-	s, err := apt.NewSigner()
+	s, err = apt.NewSigner()
 	if err != nil {
 		return nil, err
 	}
@@ -61,9 +53,22 @@ func keySigner(path string) (*apt.Signer, error) {
 	}
 	if err := os.Link(tmp.Name(), path); err != nil {
 		if errors.Is(err, fs.ErrExist) {
-			return keySigner(path)
+			return readKey(path)
 		}
 		return nil, fmt.Errorf("--key: %w", err)
+	}
+	return s, nil
+}
+
+func readKey(path string) (*apt.Signer, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("--key: %w", err)
+	}
+	defer f.Close()
+	s, err := apt.ReadSigner(f)
+	if err != nil {
+		return nil, fmt.Errorf("--key %s: %w", path, err)
 	}
 	return s, nil
 }
