@@ -126,15 +126,43 @@ jobs:
               exit 1
           fi
 
+      # Not piped into tee: a pipe would hide the script's exit status.
       - name: Write the notes
-        run: .github/release-notes.sh "${TAG}" | tee notes.md
+        run: |
+          .github/release-notes.sh "${TAG}" > notes.md
+          cat notes.md
+
+      # A tag that was moved since this run began would get this run's
+      # binaries under another commit's name.
+      - name: Check the tag still points here
+        run: |
+          here=$(git rev-parse HEAD)
+          # An annotated tag has a peeled row for its commit, a lightweight one
+          # only its own.
+          there=$(git ls-remote origin "refs/tags/${TAG}^{}" | cut -f 1)
+          if [ -z "${there}" ]; then
+              there=$(git ls-remote origin "refs/tags/${TAG}" | cut -f 1)
+          fi
+          if [ "${here}" != "${there}" ]; then
+              echo "::error::${TAG} is at ${there:-nothing} on origin, this run built ${here}"
+              exit 1
+          fi
 
       # The release is a draft until every asset is up, so it is never public
-      # with some missing. A re-run finds the release of the run before it.
+      # with some missing. A re-run takes over the draft of a run that failed
+      # part way. A public release is never touched again.
       - name: Publish
         run: |
-          if ! gh release view "${TAG}" > /dev/null 2>&1; then
+          if draft=$(gh release view "${TAG}" --json isDraft --jq .isDraft 2> view.err); then
+              if [ "${draft}" != "true" ]; then
+                  echo "::error::${TAG} is released already; delete the release to publish it again"
+                  exit 1
+              fi
+          elif grep -q 'release not found' view.err; then
               gh release create "${TAG}" --draft --verify-tag --title "${TAG}" --notes-file notes.md
+          else
+              cat view.err
+              exit 1
           fi
           gh release upload "${TAG}" dist/* --clobber
           gh release edit "${TAG}" --draft=false --title "${TAG}" --notes-file notes.md
