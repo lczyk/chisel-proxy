@@ -84,10 +84,16 @@ func mergeGODEBUG(existing, setting string) string {
 	return existing + "," + setting
 }
 
-// systemRootsPEM returns the platform CA bundle as PEM, or nil if none is found.
-// SSL_CERT_FILE replaces the platform roots entirely, so the bundle handed to
-// chisel must carry them for any other HTTPS it does.
+// systemRootsPEM returns the CA roots the child would trust without us, as PEM,
+// or nil if none are found. SSL_CERT_FILE replaces the platform bundle, so the
+// one handed to chisel must carry them for any other HTTPS it does. A bundle
+// the caller already set in SSL_CERT_FILE takes the place of the platform's.
 func systemRootsPEM() []byte {
+	if p := os.Getenv("SSL_CERT_FILE"); p != "" {
+		if b, err := os.ReadFile(p); err == nil {
+			return b
+		}
+	}
 	if runtime.GOOS == "darwin" {
 		out, err := exec.Command("security", "find-certificate", "-a", "-p",
 			"/System/Library/Keychains/SystemRootCertificates.keychain").Output()
@@ -96,7 +102,15 @@ func systemRootsPEM() []byte {
 		}
 		return nil
 	}
-	for _, p := range []string{"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"} {
+	// The files crypto/x509 itself tries on Linux.
+	for _, p := range []string{
+		"/etc/ssl/certs/ca-certificates.crt",
+		"/etc/pki/tls/certs/ca-bundle.crt",
+		"/etc/ssl/ca-bundle.pem",
+		"/etc/pki/tls/cacert.pem",
+		"/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+		"/etc/ssl/cert.pem",
+	} {
 		if b, err := os.ReadFile(p); err == nil {
 			return b
 		}
