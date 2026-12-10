@@ -92,3 +92,41 @@ func TestCutInjectsPackageThroughProxy(t *testing.T) {
 		t.Fatalf("base-files_base did not land (passthrough failed?): %v", err)
 	}
 }
+
+// TestCutInjectsBinThroughStore cuts the bin example: the payload reaches chisel
+// through the intercepted snap store. Needs a chisel that fetches bins, which no
+// release does yet, so it has a gate of its own.
+func TestCutInjectsBinThroughStore(t *testing.T) {
+	if os.Getenv("CHISEL_PROXY_E2E_BINS") != "1" {
+		t.Skip("set CHISEL_PROXY_E2E_BINS=1 to run (needs a bins-capable CHISEL + network)")
+	}
+	example, err := filepath.Abs(filepath.Join("..", "examples", "bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootfs := filepath.Join(t.TempDir(), "rootfs")
+	if err := os.MkdirAll(rootfs, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	code := cli.Main([]string{
+		"cut", "--release", filepath.Join(example, "chisel-releases"),
+		filepath.Join(example, "bin-demo-hello"), filepath.Join(example, "demo-hello.yaml"), "--",
+		"bin-demo-hello_bins", "--root", rootfs,
+	})
+	if code != 0 {
+		t.Fatalf("chisel-proxy cut exited %d", code)
+	}
+
+	want, err := os.ReadFile(filepath.Join(example, "bin-demo-hello", "usr", "bin", "demo-hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(rootfs, "usr", "bin", "demo-hello"))
+	if err != nil {
+		t.Fatalf("injected file missing from rootfs: %v", err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("injected file content mismatch: %q", got)
+	}
+}
