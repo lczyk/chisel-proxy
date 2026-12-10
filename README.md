@@ -24,7 +24,8 @@ chisel-proxy cut ./demo-hello_1.0_amd64.deb ./demo-hello.yaml \
 each positional before `--` is one of:
 
 - a `.deb` file, served as-is,
-- a directory, packed into a `.deb` on the fly (honouring `DEBIAN/control` if present, else fabricating one),
+- a directory, packed into a `.deb` on the fly (honouring `DEBIAN/control` if present and filling in any fields it lacks, else fabricating one),
+- `<name>=<dir>`, a directory packed as package `<name>` rather than under its own base name, e.g. `rootfs=./rootfs1`. a path that exists is never split at its `=`,
 - a `.yaml`/`.yml` package slices file, spliced into the release checkout for you.
 
 everything after `--` is forwarded to real `chisel cut` (or `chisel info`, see below). your checkout is never touched: chisel-proxy copies it to a temp dir, injects the archive + public key + your slices there, and points chisel at the copy. a throwaway cache is used per run so every run starts clean, and chisel's exit code is passed through. the `chisel` binary is found on `PATH`, or set `CHISEL=/path/to/chisel`.
@@ -47,12 +48,28 @@ it prints the `http_proxy` line, the `chisel.yaml` blocks to paste, and a stub s
 
 see `example/`.
 
+## without a chisel-releases checkout
+
+when there is no `chisel.yaml` in the working directory and `--release` is not given, `cut` and `info` make a release that holds the proxy archive and your slices and nothing else, at archive version `0.0.0` unless `--version` says otherwise. this is for packages you slice from your own debs and directories alone:
+
+```shell
+chisel-proxy cut rootfs=./rootfs1 ./rootfs.yaml -- --root ./out rootfs_all
+```
+
+a slice that names an upstream package fails in chisel, since there is no upstream archive to find it in. run inside a checkout, or pass `--release`, to have one.
+
+## many runs in a row
+
+every run signs its archive with a fresh key, which is a good part of the cost of a small cut. a caller that runs many can keep one key with `--key <file>`: the file is read if it is there, and written with a new key, mode `0600`, if it is not. a file that does not parse is an error and is left as it is.
+
+the file holds an unencrypted private key. the only thing that trusts it is the temp release copy of a run that uses it, so a leaked key lets nobody sign for anything real, but it is still no file to commit.
+
 ## library
 
 the building blocks are importable as `github.com/lczyk/chisel-proxy/pkg`, a module of its own with a short dependency list:
 
 - `pkg/deb` -- build a `.deb` from a directory or read one back, no dpkg.
-- `pkg/apt` -- an in-memory, signed apt archive built from `.deb`s.
+- `pkg/apt` -- an in-memory, signed apt archive built from `.deb`s. make one `apt.Signer` and pass it to `apt.NewWithSigner` to sign many archives with one key.
 - `pkg/temp-release` -- throwaway chisel-releases directories: a copy of a checkout or a fresh one, with slices spliced in.
 
 ```shell
