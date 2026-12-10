@@ -58,6 +58,15 @@ chisel-proxy cut rootfs=./rootfs1 ./rootfs.yaml -- --root ./out rootfs_all
 
 a slice that names an upstream package fails in chisel, since there is no upstream archive to find it in. run inside a checkout, or pass `--release`, to have one.
 
+`--release` also takes the name of a release, as in `ubuntu-24.04`. chisel-proxy then downloads that branch of chisel-releases, the way chisel itself does, and injects into the download. this is for a cut that needs both your own packages and upstream slices, with no checkout at hand:
+
+```shell
+chisel-proxy cut --release ubuntu-24.04 rootfs=./rootfs1 ./rootfs.yaml \
+    -- --root ./out rootfs_all base-files_base
+```
+
+a directory wins over a name: `--release ubuntu-24.04` means the directory `ubuntu-24.04` if there is one, and the download only if there is not. nothing is cached, so each run downloads the release again, and with no `--release` nothing is ever downloaded.
+
 ## many runs in a row
 
 every run signs its archive with a fresh key, which is a good part of the cost of a small cut. a caller that runs many can keep one key with `--key <file>`: the file is read if it is there, and written with a new key, mode `0600`, if it is not. a file that does not parse is an error and is left as it is.
