@@ -18,9 +18,10 @@ import (
 // epoch is a fixed timestamp for archive members, keeping builds reproducible.
 var epoch = time.Unix(0, 0)
 
-// FromDir packs dir into a .deb. If dir/DEBIAN/control exists it is used
-// verbatim; otherwise a minimal control stanza is fabricated from def. Files
-// under DEBIAN/ are package metadata, everything else is payload.
+// FromDir packs dir into a .deb. If dir/DEBIAN/control exists it is used, with
+// any of the fields a .deb needs that it lacks filled in from def; otherwise
+// the whole stanza comes from def. Files under DEBIAN/ are package metadata,
+// everything else is payload.
 func FromDir(dir string, def Defaults) (*Package, error) {
 	info, err := os.Stat(dir)
 	if err != nil {
@@ -59,9 +60,7 @@ func FromDir(dir string, def Defaults) (*Package, error) {
 		}
 	}
 
-	if control == "" {
-		control = fabricateControl(name, version, arch)
-	}
+	control = completeControl(control, name, version, arch)
 
 	dataTar, files, err := buildDataTar(dir)
 	if err != nil {
@@ -104,13 +103,24 @@ func controlForDir(dir string) (string, error) {
 	return control, nil
 }
 
-func fabricateControl(name, version, arch string) string {
+// completeControl appends each field of a minimal stanza that control lacks
+// (all of them for an empty control), so a partial DEBIAN/control still yields
+// a .deb that FromFile can read back.
+func completeControl(control, name, version, arch string) string {
+	fields := []struct{ key, value string }{
+		{"Package", name},
+		{"Version", version},
+		{"Architecture", arch},
+		{"Maintainer", "chisel-proxy <chisel-proxy@localhost>"},
+		{"Description", "Package injected by chisel-proxy."},
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Package: %s\n", name)
-	fmt.Fprintf(&b, "Version: %s\n", version)
-	fmt.Fprintf(&b, "Architecture: %s\n", arch)
-	b.WriteString("Maintainer: chisel-proxy <chisel-proxy@localhost>\n")
-	b.WriteString("Description: Package injected by chisel-proxy.\n")
+	b.WriteString(control)
+	for _, f := range fields {
+		if controlField(control, f.key) == "" {
+			fmt.Fprintf(&b, "%s: %s\n", f.key, f.value)
+		}
+	}
 	return b.String()
 }
 

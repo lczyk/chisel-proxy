@@ -32,8 +32,8 @@ type Package struct {
 	Size    int
 }
 
-// Defaults fill in control fields when a packed directory carries no
-// DEBIAN/control of its own.
+// Defaults fill in the control fields a packed directory's DEBIAN/control
+// lacks, or all of them when it has none.
 type Defaults struct {
 	Name    string
 	Version string

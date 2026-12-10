@@ -61,6 +61,31 @@ func TestFromDirHonoursControlAndSkipsDEBIAN(t *testing.T) {
 	assert.EqualArrays(t, pkg.Files, []string{"/usr/bin/x"})
 }
 
+// A partial DEBIAN/control gets the missing fields from the defaults, in the
+// .deb itself and not just in the returned Package.
+func TestFromDirCompletesPartialControl(t *testing.T) {
+	dir := t.TempDir()
+	pkgDir := filepath.Join(dir, "rootfs1")
+	writeFile(t, filepath.Join(pkgDir, "DEBIAN", "control"), "Package: rootfs", 0644)
+	writeFile(t, filepath.Join(pkgDir, "usr", "bin", "x"), "x", 0755)
+
+	pkg, err := FromDir(pkgDir, Defaults{Arch: "amd64", Version: "1.0"})
+	assert.NoError(t, err)
+	assert.Equal(t, pkg.Control, "Package: rootfs\n"+
+		"Version: 1.0\n"+
+		"Architecture: amd64\n"+
+		"Maintainer: chisel-proxy <chisel-proxy@localhost>\n"+
+		"Description: Package injected by chisel-proxy.\n")
+
+	debPath := filepath.Join(dir, "out.deb")
+	assert.NoError(t, os.WriteFile(debPath, pkg.Data, 0644))
+	got, err := FromFile(debPath)
+	assert.NoError(t, err)
+	assert.Equal(t, got.Name, "rootfs")
+	assert.Equal(t, got.Version, "1.0")
+	assert.Equal(t, got.Arch, "amd64")
+}
+
 func TestInferArch(t *testing.T) {
 	a, err := InferArch()
 	assert.NoError(t, err)
@@ -104,7 +129,7 @@ func TestFromFileListsHardLinks(t *testing.T) {
 	assert.NoError(t, tw.WriteHeader(&tar.Header{Name: "./usr/bin/b", Typeflag: tar.TypeLink, Linkname: "./usr/bin/a", Mode: 0755}))
 	assert.NoError(t, tw.Close())
 	assert.NoError(t, gz.Close())
-	control, err := buildControlTar(fabricateControl("demo", "1.0", "amd64"))
+	control, err := buildControlTar(completeControl("", "demo", "1.0", "amd64"))
 	assert.NoError(t, err)
 	raw, err := buildAr(control, data.Bytes())
 	assert.NoError(t, err)
