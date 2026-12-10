@@ -5,7 +5,9 @@
 // We sign with the maintained github.com/ProtonMail/go-crypto fork. chisel
 // verifies with the frozen golang.org/x/crypto/openpgp; the OpenPGP wire format
 // is identical, so its output verifies there. To stay within what the frozen
-// verifier can parse, the key is forced to RSA and version 4.
+// verifier can parse, the key is forced to RSA and version 4. Only a temp
+// release copy made for the same run ever trusts the key, so its size buys no
+// security, and 2048 bits keeps key generation a fraction of the cost of 3072.
 package sign
 
 import (
@@ -28,7 +30,7 @@ type Signer struct {
 // New generates a fresh signing key. name and email are cosmetic; chisel checks
 // neither.
 func New(name, email string) (*Signer, error) {
-	return newWithBits(name, email, 3072)
+	return newWithBits(name, email, 2048)
 }
 
 func newWithBits(name, email string, bits int) (*Signer, error) {
