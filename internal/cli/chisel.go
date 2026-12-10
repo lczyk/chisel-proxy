@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -48,6 +49,44 @@ func checkOwnedFlags(verb string, f flags, fwd []string) error {
 	return nil
 }
 
+// releaseKind is what the --release flag of a run asks for.
+type releaseKind int
+
+const (
+	releaseSynthetic releaseKind = iota // none: the proxy archive alone
+	releaseHere                         // the checkout in the working directory
+	releaseDir                          // the checkout the flag names
+	releaseName                         // a release to download
+)
+
+// fetchRelease is a variable so that tests need no network.
+var fetchRelease = release.Fetch
+
+// resolveRelease decides what value, the --release flag, stands for. A
+// directory always wins, so every value that worked before the flag took names
+// still means the same. Only a value known not to exist can be a name: a path
+// that cannot be examined is an error, never a download.
+func resolveRelease(value string, stat func(string) (fs.FileInfo, error)) (releaseKind, error) {
+	if value == "" {
+		if _, err := stat("chisel.yaml"); errors.Is(err, fs.ErrNotExist) {
+			return releaseSynthetic, nil
+		}
+		return releaseHere, nil
+	}
+	info, err := stat(value)
+	switch {
+	case err == nil && info.IsDir():
+		return releaseDir, nil
+	case err == nil:
+		return 0, fmt.Errorf("--release %s: not a directory", value)
+	case !errors.Is(err, fs.ErrNotExist):
+		return 0, fmt.Errorf("--release %s: %w", value, err)
+	case release.IsName(value):
+		return releaseName, nil
+	}
+	return 0, fmt.Errorf("--release %s: no such directory, and not a release name like ubuntu-24.04", value)
+}
+
 // runChisel runs "chisel <verb> --release <temp-copy> [--arch <a>] <forwarded
 // args>" against the full setup: proxy archive, injected release copy, spliced
 // slices and a throwaway cache. --arch is forwarded only when given; otherwise
@@ -83,12 +122,10 @@ func runChisel(verb string, args []string) int {
 		errf(err)
 		return 1
 	}
-	releaseDir := f.release
-	synthetic := false
-	if releaseDir == "" {
-		releaseDir = "."
-		_, err := os.Stat("chisel.yaml")
-		synthetic = errors.Is(err, fs.ErrNotExist)
+	kind, err := resolveRelease(f.release, os.Stat)
+	if err != nil {
+		errf(err)
+		return 1
 	}
 
 	pkgs, sliceFiles, err := buildInputs(pos, deb.Defaults{Arch: arch, Version: f.version})
@@ -113,11 +150,24 @@ func runChisel(verb string, args []string) int {
 
 	var tmpRelease string
 	var cleanupRel func() error
-	if synthetic {
+	switch kind {
+	case releaseSynthetic:
 		fmt.Fprintf(os.Stderr, "[chisel-proxy] no chisel.yaml here and no --release, so the proxy archive is the only one\n")
 		tmpRelease, cleanupRel, err = release.Synthetic(archive, f.version, sliceFiles)
-	} else {
-		tmpRelease, cleanupRel, err = release.Inject(releaseDir, archive, f.version, sliceFiles)
+	case releaseHere:
+		tmpRelease, cleanupRel, err = release.Inject(".", archive, f.version, sliceFiles)
+	case releaseDir:
+		tmpRelease, cleanupRel, err = release.Inject(f.release, archive, f.version, sliceFiles)
+	case releaseName:
+		fmt.Fprintf(os.Stderr, "[chisel-proxy] fetching release %s\n", f.release)
+		var fetched string
+		var removeFetched func() error
+		fetched, removeFetched, err = fetchRelease(context.Background(), f.release)
+		if err == nil {
+			// Inject copies it, so the download is done with either way.
+			tmpRelease, cleanupRel, err = release.Inject(fetched, archive, f.version, sliceFiles)
+			_ = removeFetched()
+		}
 	}
 	if err != nil {
 		errf(err)

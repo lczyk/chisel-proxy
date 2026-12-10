@@ -1,9 +1,13 @@
 package cli
 
 import (
+	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/lczyk/assert"
@@ -155,4 +159,152 @@ func TestCutForwardsArchOnlyWhenGiven(t *testing.T) {
 		s := readSeen(t, filepath.Join(out, "cut"))
 		assert.EqualArrays(t, s.argv[3:], tc.want)
 	}
+}
+
+// A caller with no checkout: a named directory, a slices file and a key, run
+// from a directory with no chisel.yaml. Chisel must get a release that holds
+// the proxy archive alone, and nothing may be fetched for it.
+func TestCutWithoutReleaseUsesProxyArchiveAlone(t *testing.T) {
+	tmp := t.TempDir()
+	pkgDir := filepath.Join(tmp, "rootfs")
+	assert.NoError(t, os.MkdirAll(filepath.Join(pkgDir, "x"), 0755))
+	assert.NoError(t, os.WriteFile(filepath.Join(pkgDir, "x", "f"), []byte("x"), 0644))
+	slice := filepath.Join(tmp, "lt.yaml")
+	assert.NoError(t, os.WriteFile(slice, []byte("package: lt\n\narchive: chisel-proxy\n\nslices:\n  all:\n    contents:\n      /x/f:\n"), 0644))
+	key := filepath.Join(tmp, "key")
+	cwd := filepath.Join(tmp, "cwd")
+	assert.NoError(t, os.MkdirAll(cwd, 0755))
+	t.Chdir(cwd)
+
+	script := filepath.Join(tmp, "chisel")
+	assert.NoError(t, os.WriteFile(script, []byte(fakeChisel), 0755))
+	out := filepath.Join(tmp, "out")
+	t.Setenv("CHISEL", script)
+	t.Setenv("FAKE_CHISEL_OUT", out)
+
+	dst := filepath.Join(tmp, "dst")
+	code := Main([]string{"cut", "--key", key, "lt=" + pkgDir, slice, "--", "--root", dst, "lt_all"})
+	assert.Equal(t, code, 3)
+
+	s := readSeen(t, filepath.Join(out, "cut"))
+	assert.EqualArrays(t, s.argv[3:], []string{"--root", dst, "lt_all"})
+	assert.Len(t, s.archives, 1)
+	_, ok := s.archives["chisel-proxy"]
+	assert.That(t, ok, "the proxy archive is missing")
+	assert.ContainsString(t, s.tree, "./slices/lt.yaml")
+	_, err := os.Stat(key)
+	assert.NoError(t, err)
+}
+
+func TestResolveRelease(t *testing.T) {
+	tmp := t.TempDir()
+	t.Chdir(tmp)
+	assert.NoError(t, os.MkdirAll(filepath.Join(tmp, "checkout"), 0755))
+	assert.NoError(t, os.MkdirAll(filepath.Join(tmp, "ubuntu-22.04"), 0755))
+	assert.NoError(t, os.WriteFile(filepath.Join(tmp, "file"), nil, 0644))
+	assert.NoError(t, os.WriteFile(filepath.Join(tmp, "ubuntu-20.04"), nil, 0644))
+	assert.NoError(t, os.Symlink("checkout", filepath.Join(tmp, "link")))
+
+	for _, tc := range []struct {
+		value string
+		want  releaseKind
+		err   string
+	}{
+		{value: "", want: releaseSynthetic},
+		{value: ".", want: releaseDir},
+		{value: "checkout", want: releaseDir},
+		{value: "./checkout", want: releaseDir},
+		{value: filepath.Join(tmp, "checkout"), want: releaseDir},
+		{value: "link", want: releaseDir},
+		{value: "ubuntu-22.04", want: releaseDir},
+		{value: "ubuntu-22.04/", want: releaseDir},
+		{value: "ubuntu-24.04", want: releaseName},
+		{value: "file", err: "not a directory"},
+		{value: "ubuntu-20.04", err: "not a directory"},
+		{value: "ubuntu-20.04/x", err: "not a directory"},
+		{value: "missing", err: "no such directory, and not a release name"},
+		{value: "missing/ubuntu-24.04", err: "no such directory, and not a release name"},
+		{value: "./ubuntu-24.04", err: "no such directory, and not a release name"},
+		{value: "ubuntu-24.04/", err: "no such directory, and not a release name"},
+		{value: "ubuntu", err: "no such directory, and not a release name"},
+		{value: "Ubuntu-24.04", err: "no such directory, and not a release name"},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			got, err := resolveRelease(tc.value, os.Stat)
+			if tc.err != "" {
+				assert.Error(t, err, tc.err)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, got, tc.want)
+		})
+	}
+
+	t.Run("a checkout in the working directory", func(t *testing.T) {
+		assert.NoError(t, os.WriteFile(filepath.Join(tmp, "chisel.yaml"), nil, 0644))
+		got, err := resolveRelease("", os.Stat)
+		assert.NoError(t, err)
+		assert.Equal(t, got, releaseHere)
+	})
+
+	// Only a path known to be absent may be downloaded.
+	t.Run("a path that cannot be examined", func(t *testing.T) {
+		denied := func(string) (fs.FileInfo, error) {
+			return nil, &fs.PathError{Op: "stat", Path: "ubuntu-24.04", Err: syscall.EACCES}
+		}
+		_, err := resolveRelease("ubuntu-24.04", denied)
+		assert.Error(t, err, "permission denied")
+	})
+}
+
+func TestCutFetchesANamedRelease(t *testing.T) {
+	tmp := t.TempDir()
+	t.Chdir(tmp)
+	slice := filepath.Join(tmp, "demo.yaml")
+	assert.NoError(t, os.WriteFile(slice, []byte("package: demo\n"), 0644))
+	script := filepath.Join(tmp, "chisel")
+	assert.NoError(t, os.WriteFile(script, []byte(fakeChisel), 0755))
+	out := filepath.Join(tmp, "out")
+	t.Setenv("CHISEL", script)
+	t.Setenv("FAKE_CHISEL_OUT", out)
+
+	fetched := filepath.Join(tmp, "fetched")
+	var asked []string
+	old := fetchRelease
+	t.Cleanup(func() { fetchRelease = old })
+	fetchRelease = func(_ context.Context, name string) (string, func() error, error) {
+		asked = append(asked, name)
+		if name != "ubuntu-24.04" {
+			return "", nil, errors.New("no release named " + name)
+		}
+		assert.NoError(t, os.MkdirAll(filepath.Join(fetched, "slices"), 0755))
+		assert.NoError(t, os.WriteFile(filepath.Join(fetched, "slices", "bash.yaml"), []byte("package: bash\n"), 0644))
+		assert.NoError(t, os.WriteFile(filepath.Join(fetched, "chisel.yaml"), []byte(
+			"format: v2\n\narchives:\n  ubuntu:\n    version: 24.04\n    components: [main]\n    suites: [noble]\n    priority: 20\n    public-keys: [ubuntu-key]\n\npublic-keys:\n  ubuntu-key:\n    id: \"0000000000000000\"\n    armor: |\n      placeholder\n"), 0644))
+		return fetched, func() error { return os.RemoveAll(fetched) }, nil
+	}
+
+	for _, verb := range []string{"cut", "info"} {
+		assert.Equal(t, Main([]string{verb, "--release", "ubuntu-24.04", slice, "--", "demo_bins"}), 3)
+		s := readSeen(t, filepath.Join(out, verb))
+		assert.NotEqual(t, s.argv[2], fetched)
+		assert.Len(t, s.archives, 2)
+		assert.ContainsString(t, s.tree, "./slices/bash.yaml")
+		assert.ContainsString(t, s.tree, "./slices/demo.yaml")
+		_, err := os.Stat(fetched)
+		assert.That(t, os.IsNotExist(err), "the fetched release was left behind")
+	}
+
+	// A directory of that name wins, and nothing is fetched.
+	asked = nil
+	assert.NoError(t, os.MkdirAll(filepath.Join(tmp, "ubuntu-24.04"), 0755))
+	assert.Equal(t, Main([]string{"cut", "--release", "ubuntu-24.04", slice, "--", "demo_bins"}), 1)
+	assert.Len(t, asked, 0)
+
+	// A failed fetch never reaches chisel.
+	assert.NoError(t, os.RemoveAll(out))
+	assert.Equal(t, Main([]string{"cut", "--release", "ubuntu-99.99", slice, "--", "demo_bins"}), 1)
+	assert.EqualArrays(t, asked, []string{"ubuntu-99.99"})
+	_, err := os.Stat(out)
+	assert.That(t, os.IsNotExist(err), "chisel ran after a failed fetch")
 }
