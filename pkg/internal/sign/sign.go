@@ -1,17 +1,21 @@
 // Package sign creates an ephemeral OpenPGP key and produces the two artefacts
 // chisel needs: a clearsigned InRelease and a single-packet armored public key.
-// The key is generated per run and never persisted or reused.
+// The key is generated per run unless a caller keeps one: WritePrivateKey and
+// Read save it and load it back.
 //
 // We sign with the maintained github.com/ProtonMail/go-crypto fork. chisel
 // verifies with the frozen golang.org/x/crypto/openpgp; the OpenPGP wire format
 // is identical, so its output verifies there. To stay within what the frozen
-// verifier can parse, the key is forced to RSA and version 4.
+// verifier can parse, the key is forced to RSA and version 4. Only a temp
+// release copy made for the same run ever trusts the key, so its size buys no
+// security, and 2048 bits keeps key generation a fraction of the cost of 3072.
 package sign
 
 import (
 	"bytes"
 	"crypto"
 	"fmt"
+	"io"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
@@ -28,16 +32,20 @@ type Signer struct {
 // New generates a fresh signing key. name and email are cosmetic; chisel checks
 // neither.
 func New(name, email string) (*Signer, error) {
-	return newWithBits(name, email, 3072)
+	return newWithBits(name, email, 2048)
 }
 
-func newWithBits(name, email string, bits int) (*Signer, error) {
-	cfg := &packet.Config{
+func newConfig(bits int) *packet.Config {
+	return &packet.Config{
 		Algorithm:   packet.PubKeyAlgoRSA, // RSA v4 keeps the frozen x/crypto verifier able to parse it
 		RSABits:     bits,
 		DefaultHash: crypto.SHA256,
 		V6Keys:      false,
 	}
+}
+
+func newWithBits(name, email string, bits int) (*Signer, error) {
+	cfg := newConfig(bits)
 	e, err := openpgp.NewEntity(name, "chisel-proxy ephemeral archive key", email, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("cannot generate signing key: %w", err)
@@ -47,6 +55,43 @@ func newWithBits(name, email string, bits int) (*Signer, error) {
 	// primary alone.
 	e.Subkeys = nil
 	return &Signer{entity: e, cfg: cfg}, nil
+}
+
+// Read loads a key that WritePrivateKey saved. It refuses anything but one
+// unencrypted RSA v4 key with no subkeys, the only form chisel can verify.
+func Read(r io.Reader) (*Signer, error) {
+	el, err := openpgp.ReadArmoredKeyRing(r)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read signing key: %w", err)
+	}
+	if len(el) != 1 {
+		return nil, fmt.Errorf("cannot read signing key: want one key, found %d", len(el))
+	}
+	e := el[0]
+	switch {
+	case e.PrivateKey == nil:
+		return nil, fmt.Errorf("cannot read signing key: no private key")
+	case e.PrivateKey.Encrypted:
+		return nil, fmt.Errorf("cannot read signing key: private key is encrypted")
+	case e.PrimaryKey.PubKeyAlgo != packet.PubKeyAlgoRSA || e.PrimaryKey.Version != 4:
+		return nil, fmt.Errorf("cannot read signing key: not an RSA v4 key")
+	case len(e.Subkeys) > 0:
+		return nil, fmt.Errorf("cannot read signing key: has subkeys")
+	}
+	return &Signer{entity: e, cfg: newConfig(0)}, nil
+}
+
+// WritePrivateKey writes the key, private half included and unencrypted, as an
+// armored block that Read loads.
+func (s *Signer) WritePrivateKey(w io.Writer) error {
+	aw, err := armor.Encode(w, openpgp.PrivateKeyType, nil)
+	if err != nil {
+		return err
+	}
+	if err := s.entity.SerializePrivateWithoutSigning(aw, s.cfg); err != nil {
+		return err
+	}
+	return aw.Close()
 }
 
 // KeyID returns the 16-hex-uppercase long key id, the form chisel matches a

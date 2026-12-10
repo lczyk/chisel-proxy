@@ -1,6 +1,10 @@
 // Package deb builds a .deb from a directory and reads metadata back out of an
 // existing one, all in-process: no dpkg, no external tooling. The ar container
 // and gzip tarballs it writes are exactly what chisel's own reader consumes.
+//
+// Doing this by hand is deliberate. chisel-proxy has to hold a .deb before
+// chisel is asked anything, and chisel keeps its own deb code internal. A
+// tool that only wants to know what a package holds should cut it with chisel.
 package deb
 
 import (
@@ -28,8 +32,8 @@ type Package struct {
 	Size    int
 }
 
-// Defaults fill in control fields when a packed directory carries no
-// DEBIAN/control of its own.
+// Defaults fill in the control fields a packed directory's DEBIAN/control
+// lacks, or all of them when it has none.
 type Defaults struct {
 	Name    string
 	Version string

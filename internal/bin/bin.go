@@ -19,7 +19,7 @@ import (
 
 	"github.com/ulikunitz/xz"
 
-	"github.com/lczyk/chisel-proxy/internal/deb"
+	"github.com/lczyk/chisel-proxy/pkg/deb"
 )
 
 var epoch = time.Unix(0, 0)

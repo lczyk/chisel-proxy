@@ -6,12 +6,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
+	chiselproxy "github.com/lczyk/chisel-proxy"
 	"github.com/lczyk/chisel-proxy/internal/bin"
-	"github.com/lczyk/chisel-proxy/internal/deb"
-	vinfo "github.com/lczyk/chisel-proxy/src/version"
+	"github.com/lczyk/chisel-proxy/pkg/deb"
 	ver "github.com/lczyk/version/go"
 )
 
@@ -24,12 +25,12 @@ func Main(args []string) int {
 		return 2
 	}
 	switch args[0] {
-	case "cut":
-		return runCut(args[1:])
+	case "cut", "info":
+		return runChisel(args[0], args[1:])
 	case "serve":
 		return runServe(args[1:])
 	case "version", "--version", "-v":
-		fmt.Println(ver.FormatVersion(vinfo.Version, vinfo.CommitSHA, vinfo.BuildDate, vinfo.BuildInfo))
+		fmt.Println(ver.Read(fileVersion(chiselproxy.VersionFile)))
 		return 0
 	case "help", "--help", "-h":
 		usage(os.Stdout)
@@ -47,17 +48,18 @@ type flags struct {
 	arch    string
 	version string
 	release string
+	key     string
 	keep    bool
 }
 
-// parseArgs pulls recognised flags and positionals out of args. When forCut is
+// parseArgs pulls recognised flags and positionals out of args. When forward is
 // true, a "--" token ends flag/positional parsing and everything after it is
 // returned as forwarded arguments.
-func parseArgs(args []string, forCut bool) (f flags, pos, fwd []string, err error) {
+func parseArgs(args []string, forward bool) (f flags, pos, fwd []string, err error) {
 	i := 0
 	for i < len(args) {
 		a := args[i]
-		if forCut && a == "--" {
+		if forward && a == "--" {
 			fwd = append(fwd, args[i+1:]...)
 			return f, pos, fwd, nil
 		}
@@ -105,6 +107,10 @@ func parseArgs(args []string, forCut bool) (f flags, pos, fwd []string, err erro
 				if f.release, err = need(); err != nil {
 					return f, nil, nil, err
 				}
+			case "key":
+				if f.key, err = need(); err != nil {
+					return f, nil, nil, err
+				}
 			case "keep":
 				f.keep = true
 			default:
@@ -119,13 +125,31 @@ func parseArgs(args []string, forCut bool) (f flags, pos, fwd []string, err erro
 	return f, pos, fwd, nil
 }
 
+// pkgNameExp is a Debian package name, as policy 5.6.1 defines it.
+var pkgNameExp = regexp.MustCompile(`^[a-z0-9][a-z0-9+.-]+$`)
+
+// splitNamedDir splits a <name>=<dir> input. A path that exists is never split,
+// so a directory with '=' in its name still works as a plain input.
+func splitNamedDir(p string) (name, dir string, ok bool) {
+	if _, err := os.Lstat(p); err == nil {
+		return "", p, false
+	}
+	name, dir, ok = strings.Cut(p, "=")
+	if !ok || !pkgNameExp.MatchString(name) {
+		return "", p, false
+	}
+	return name, dir, true
+}
+
 // buildInputs classifies each path by kind, following chisel's own bin- naming
 // convention:
 //   - a bin-*/ directory        -> packed as a bin package
-//   - any other directory       -> packed as a deb package
+//   - any other directory       -> packed as a deb package, named by a <name>=
+//     prefix if it has one
 //   - a .deb file               -> deb package, served as-is
 //   - a .tar.xz file            -> bin package, served as-is
 //   - a .yaml/.yml file         -> slice definition, spliced into the release
+//     (chisel verbs only)
 func buildInputs(paths []string, def deb.Defaults) (pkgs []*deb.Package, bins []*bin.Bin, slices []string, err error) {
 	if len(paths) == 0 {
 		return nil, nil, nil, fmt.Errorf("no inputs given")
@@ -134,23 +158,32 @@ func buildInputs(paths []string, def deb.Defaults) (pkgs []*deb.Package, bins []
 		return bin.Defaults{Name: strings.TrimPrefix(name, "bin-"), Arch: def.Arch, Version: def.Version}
 	}
 	for _, p := range paths {
+		name, p, named := splitNamedDir(p)
 		fi, err := os.Stat(p)
 		if err != nil {
 			return nil, nil, nil, err
 		}
+		if named && !fi.IsDir() {
+			return nil, nil, nil, fmt.Errorf("%s=%s: only a directory takes a package name", name, p)
+		}
 		base := filepath.Base(filepath.Clean(p))
 		lower := strings.ToLower(base)
 		switch {
-		case fi.IsDir() && strings.HasPrefix(base, "bin-"):
+		case fi.IsDir() && !named && strings.HasPrefix(base, "bin-"):
 			b, err := bin.FromDir(p, binDef(base))
 			if err != nil {
 				return nil, nil, nil, err
 			}
 			bins = append(bins, b)
 		case fi.IsDir():
-			pkg, err := deb.FromDir(p, def)
+			d := def
+			d.Name = name
+			pkg, err := deb.FromDir(p, d)
 			if err != nil {
 				return nil, nil, nil, err
+			}
+			if named && pkg.Name != name {
+				return nil, nil, nil, fmt.Errorf("%s=%s: DEBIAN/control names the package %s", name, p, pkg.Name)
 			}
 			pkgs = append(pkgs, pkg)
 		case strings.HasSuffix(lower, ".deb"):
@@ -176,6 +209,18 @@ func buildInputs(paths []string, def deb.Defaults) (pkgs []*deb.Package, bins []
 	return pkgs, bins, slices, nil
 }
 
+// fileVersion returns the version line of a VERSION file: the first line that
+// is neither blank nor a # comment.
+func fileVersion(content string) string {
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(line, "#") {
+			return line
+		}
+	}
+	return ""
+}
+
 func resolveArch(a string) (string, error) {
 	if a != "" {
 		if !deb.ValidArch(a) {
@@ -194,32 +239,39 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `chisel-proxy - serve your own .debs to chisel, no upload needed
 
 usage:
-  chisel-proxy cut   [flags] <deb|dir|slice.yaml>... -- <chisel cut args>
-  chisel-proxy serve [flags] <deb|dir>...
+  chisel-proxy cut   [flags] <deb|dir|name=dir|bin|slice.yaml>... -- <chisel cut args>
+  chisel-proxy info  [flags] <deb|dir|name=dir|bin|slice.yaml>... -- <chisel info args>
+  chisel-proxy serve [flags] <deb|dir|name=dir>...
   chisel-proxy version
 
 each positional is one of:
-  <deb>          a .deb file, served as-is
-  <dir>          a directory, packed into a .deb (honouring DEBIAN/control if present)
-  bin-<name>/    a directory, packed into a bin package (cut only)
-  <name>.tar.xz  a prebuilt bin tarball, served as-is (cut only)
-  <slice.yaml>   a slice definition, spliced into the release checkout (cut only)
+  <deb>         a .deb file, served as-is
+  <dir>         a directory, packed into a .deb (honouring DEBIAN/control if present)
+  <name>=<dir>  the same, as package <name> rather than the directory's base name
+  bin-<name>/   a directory, packed into a bin package (cut, info)
+  <name>.tar.xz a prebuilt bin tarball, served as-is (cut, info)
+  <slice.yaml>  a package slices file, spliced into the release checkout (cut, info)
 
 a bin package is served to chisel as store package <name> over a TLS-intercepted
-snap store. a slice definition with a 'store:' field goes where chisel reads
-store slices from (bin-slices/ in a format v3 release). works on Linux, and on
-macOS with a chisel built with Go 1.27+ (SSL_CERT_FILE).
+snap store. a slices file with a 'store:' field goes where chisel reads store
+slices from (bin-slices/ in a format v3 release). works on Linux, and on macOS
+with a chisel built with Go 1.27+ (SSL_CERT_FILE).
 
 flags:
-  --release <dir>   chisel-releases checkout to inject into (cut; default ".")
+  --release <dir>   chisel-releases checkout to inject into (cut, info; default ".",
+                    or, with no chisel.yaml there, a release of the proxy archive alone)
   --port <n>        proxy port (default: auto-pick a free one)
   --name <s>        suite/component/archive name (default "chisel-proxy")
-  --arch <a>        Debian architecture (default: infer from host)
+  --arch <a>        Debian architecture (cut, serve; default: infer from host)
   --version <v>     packed-deb version / archive version (default "0.0.0" / from release)
-  --keep            keep the temp release copy and cache dir (cut)
+  --key <file>      sign with the key in <file>, written there first if missing
+  --keep            keep the temp release copy and cache dir (cut, info)
 
-cut runs "chisel cut --release <temp-copy> <your args>" with http_proxy pointed
-at the proxy and a throwaway cache, then passes chisel's exit code through.
+cut and info run "chisel <verb> --release <temp-copy> <your args>" with
+http_proxy pointed at the proxy and a throwaway cache, then pass chisel's exit
+code through. both get the identical setup, so info sees exactly what cut sees.
+cut also forwards --arch to chisel when given. --release and --arch belong
+before '--', never after.
 serve brings the proxy up and prints the chisel.yaml blocks to paste yourself.
 `)
 }

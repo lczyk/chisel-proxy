@@ -1,22 +1,22 @@
 // Package release wires a proxy's synthetic archive into a chisel-releases
-// checkout for `cut` mode: it copies the checkout to a temp dir and adds a
-// low-priority archive entry plus the ephemeral public key to the copy's
-// chisel.yaml, leaving the user's checkout untouched. It also renders the same
-// blocks as text for `serve` mode to print.
+// checkout for the forwarded chisel verbs (`cut`, `info`): it copies the
+// checkout to a temp dir and adds a low-priority archive entry plus the
+// ephemeral public key to the copy's chisel.yaml, leaving the user's checkout
+// untouched. Without a checkout, it makes a release of the proxy archive alone.
+// It also renders the same blocks as text for `serve` mode to print.
 package release
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/lczyk/chisel-proxy/internal/apt"
-	"github.com/lczyk/chisel-proxy/internal/deb"
-	"github.com/lczyk/chisel-proxy/internal/sign"
+	"github.com/lczyk/chisel-proxy/pkg/apt"
+	"github.com/lczyk/chisel-proxy/pkg/deb"
+	temprelease "github.com/lczyk/chisel-proxy/pkg/temp-release"
 )
 
 const (
@@ -26,58 +26,124 @@ const (
 
 // Inject copies the chisel-releases checkout at src into a fresh temp directory,
 // adds the proxy archive (with the ephemeral public key inline) to that copy's
-// chisel.yaml, and splices each slice-definition file in slicePaths into the
-// copy (overwriting; see sliceTarget for where). It returns the copy's
+// chisel.yaml, and splices each package slices file in slicePaths into the
+// copy (overwriting; see storeSliceTarget for where). It returns the copy's
 // path and a cleanup function. If version is "" it is taken from an existing
 // archive entry. The user's checkout is never modified.
-func Inject(src string, a *apt.Archive, signer *sign.Signer, version string, slicePaths []string) (dir string, cleanup func() error, err error) {
+func Inject(src string, a *apt.Archive, version string, slicePaths []string) (dir string, cleanup func() error, err error) {
 	srcYAML := filepath.Join(src, "chisel.yaml")
 	raw, err := os.ReadFile(srcYAML)
 	if err != nil {
 		return "", nil, fmt.Errorf("cannot read %s: %w", srcYAML, err)
 	}
-	armor, err := signer.ArmoredPublicKey()
+	armor, err := a.PublicKey()
 	if err != nil {
 		return "", nil, err
 	}
-	patched, err := patchYAML(raw, a, signer.KeyID(), armor, version)
+	patched, err := patchYAML(raw, a, a.KeyID(), armor, version)
 	if err != nil {
 		return "", nil, err
 	}
 
-	tmp, err := os.MkdirTemp("", "chisel-proxy-release-*")
+	rel, err := temprelease.Copy(src)
 	if err != nil {
 		return "", nil, err
 	}
-	cleanup = func() error { return os.RemoveAll(tmp) }
-	if err := copyTree(src, tmp); err != nil {
-		_ = cleanup()
+	if err := rel.WriteChiselYAML(patched); err != nil {
+		_ = rel.Remove()
 		return "", nil, err
 	}
-	if err := os.WriteFile(filepath.Join(tmp, "chisel.yaml"), patched, 0644); err != nil {
-		_ = cleanup()
+	return addSlices(rel, raw, slicePaths)
+}
+
+// syntheticYAML is the least chisel.yaml chisel takes: a maintenance window
+// around any date it will run on, and no archives until the proxy's is added.
+const syntheticYAML = `format: v1
+maintenance:
+  standard: 2000-01-01
+  end-of-life: 9999-12-31
+archives: {}
+`
+
+// Synthetic is Inject without a checkout: a fresh release whose only archive is
+// the proxy's, with the slices files in slicePaths. If version is "" the
+// archive gets "0.0.0", the version of a packed directory.
+func Synthetic(a *apt.Archive, version string, slicePaths []string) (dir string, cleanup func() error, err error) {
+	if version == "" {
+		version = "0.0.0"
+	}
+	armor, err := a.PublicKey()
+	if err != nil {
 		return "", nil, err
 	}
-	slicesDir := filepath.Join(tmp, "slices")
-	if err := os.MkdirAll(slicesDir, 0755); err != nil {
-		_ = cleanup()
+	patched, err := patchYAML([]byte(syntheticYAML), a, a.KeyID(), armor, version)
+	if err != nil {
 		return "", nil, err
 	}
+	rel, err := temprelease.New(patched)
+	if err != nil {
+		return "", nil, err
+	}
+	return addSlices(rel, patched, slicePaths)
+}
+
+func addSlices(rel *temprelease.Release, chiselYAML []byte, slicePaths []string) (string, func() error, error) {
 	var head struct {
 		Format string `yaml:"format"`
 	}
-	_ = yaml.Unmarshal(raw, &head)
+	_ = yaml.Unmarshal(chiselYAML, &head)
 	for _, sp := range slicePaths {
-		target, err := sliceTarget(sp, head.Format)
-		if err == nil {
-			err = copyFile(sp, filepath.Join(tmp, target), 0644)
-		}
-		if err != nil {
-			_ = cleanup()
+		if err := addSlice(rel, head.Format, sp); err != nil {
+			_ = rel.Remove()
 			return "", nil, fmt.Errorf("cannot splice slice %s: %w", sp, err)
 		}
 	}
-	return tmp, cleanup, nil
+	return rel.Dir, rel.Remove, nil
+}
+
+func addSlice(rel *temprelease.Release, format, path string) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	target, err := storeSliceTarget(b, format)
+	if err != nil {
+		return err
+	}
+	if target == "" {
+		return rel.AddSlice(path)
+	}
+	target = filepath.Join(rel.Dir, target)
+	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+		return err
+	}
+	return os.WriteFile(target, b, 0644)
+}
+
+// storeSliceTarget returns where, relative to the release root, the slices file
+// with content b belongs if it describes a store package, and "" if it does
+// not. A file with a `store:` field describes one: chisel reads those from
+// bin-slices/ in format v3 and from slices/ in later formats, and wants the
+// file named after its `package:` field.
+func storeSliceTarget(b []byte, format string) (string, error) {
+	var meta struct {
+		Package string `yaml:"package"`
+		Store   string `yaml:"store"`
+	}
+	if err := yaml.Unmarshal(b, &meta); err != nil {
+		return "", err
+	}
+	if meta.Store == "" {
+		return "", nil
+	}
+	if meta.Package == "" || meta.Package != filepath.Base(meta.Package) {
+		return "", fmt.Errorf("store slice has no usable 'package' field (%q)", meta.Package)
+	}
+	dir := "slices"
+	if format == "v3" {
+		dir = "bin-slices"
+	}
+	return filepath.Join(dir, meta.Package+".yaml"), nil
 }
 
 func patchYAML(raw []byte, a *apt.Archive, keyID, armor, version string) ([]byte, error) {
@@ -100,6 +166,7 @@ func patchYAML(raw []byte, a *apt.Archive, keyID, armor, version string) ([]byte
 	if archives == nil || archives.Kind != yaml.MappingNode {
 		return nil, fmt.Errorf("chisel.yaml: no archives section")
 	}
+	archives.Style &^= yaml.FlowStyle // an empty `{}` would keep our entry on one line
 
 	prio, err := choosePriority(archives)
 	if err != nil {
@@ -199,36 +266,6 @@ func firstArchiveVersion(archives *yaml.Node) string {
 	return ""
 }
 
-// sliceTarget returns where, relative to the release root, a slice-definition
-// file belongs. A file with a `store:` field describes a store package: chisel
-// reads those from bin-slices/ in format v3 and from slices/ in later formats,
-// and wants the file named after its `package:` field. Any other file goes to
-// slices/ under its own name.
-func sliceTarget(path, format string) (string, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	var meta struct {
-		Package string `yaml:"package"`
-		Store   string `yaml:"store"`
-	}
-	if err := yaml.Unmarshal(b, &meta); err != nil {
-		return "", err
-	}
-	if meta.Store == "" {
-		return filepath.Join("slices", filepath.Base(path)), nil
-	}
-	if meta.Package == "" || meta.Package != filepath.Base(meta.Package) {
-		return "", fmt.Errorf("store slice has no usable 'package' field (%q)", meta.Package)
-	}
-	dir := "slices"
-	if format == "v3" {
-		dir = "bin-slices"
-	}
-	return filepath.Join(dir, meta.Package+".yaml"), nil
-}
-
 // RenderBlocks renders the archives: and public-keys: entries as pasteable YAML
 // text (two-space indented, ready to drop under those top-level keys). Used by
 // `serve`.
@@ -252,7 +289,7 @@ func RenderBlocks(a *apt.Archive, keyID, armor, version string, priority int) (a
 	return ab.String(), kb.String()
 }
 
-// StubSlice renders a minimal slice-definition file pulling every path a package
+// StubSlice renders a minimal package slices file pulling every path a package
 // installs, pinned to the proxy archive. Printed by `serve`.
 func StubSlice(suite string, p *deb.Package) string {
 	var b strings.Builder
@@ -321,58 +358,4 @@ func pubKeyNode(keyID, armor string) *yaml.Node {
 		strNode("armor"), &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: armor, Style: yaml.LiteralStyle},
 	)
 	return m
-}
-
-func copyTree(src, dst string) error {
-	return filepath.Walk(src, func(p string, fi os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(src, p)
-		if err != nil {
-			return err
-		}
-		if rel == "." {
-			return nil
-		}
-		if rel == ".git" || strings.HasPrefix(rel, ".git"+string(os.PathSeparator)) {
-			if fi.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		target := filepath.Join(dst, rel)
-		switch {
-		case fi.IsDir():
-			return os.MkdirAll(target, fi.Mode().Perm())
-		case fi.Mode()&os.ModeSymlink != 0:
-			link, err := os.Readlink(p)
-			if err != nil {
-				return err
-			}
-			return os.Symlink(link, target)
-		default:
-			return copyFile(p, target, fi.Mode().Perm())
-		}
-	})
-}
-
-func copyFile(src, dst string, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-		return err
-	}
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return err
-	}
-	return out.Close()
 }

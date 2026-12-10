@@ -8,9 +8,8 @@ import (
 	"github.com/lczyk/assert"
 	"gopkg.in/yaml.v3"
 
-	"github.com/lczyk/chisel-proxy/internal/apt"
-	"github.com/lczyk/chisel-proxy/internal/deb"
-	"github.com/lczyk/chisel-proxy/internal/sign"
+	"github.com/lczyk/chisel-proxy/pkg/apt"
+	"github.com/lczyk/chisel-proxy/pkg/deb"
 )
 
 type yArch struct {
@@ -32,7 +31,7 @@ type yDoc struct {
 	PublicKeys map[string]yPub  `yaml:"public-keys"`
 }
 
-func testArchiveAndSigner(t *testing.T) (*apt.Archive, *sign.Signer) {
+func testArchive(t *testing.T) *apt.Archive {
 	t.Helper()
 	dir := t.TempDir()
 	pkgDir := filepath.Join(dir, "demo")
@@ -40,11 +39,9 @@ func testArchiveAndSigner(t *testing.T) (*apt.Archive, *sign.Signer) {
 	assert.NoError(t, os.WriteFile(filepath.Join(pkgDir, "usr", "bin", "demo"), []byte("hi"), 0755))
 	p, err := deb.FromDir(pkgDir, deb.Defaults{Arch: "amd64", Version: "1.0"})
 	assert.NoError(t, err)
-	signer, err := sign.New("t", "t@example.invalid")
+	a, err := apt.New("chisel-proxy", "amd64", []*deb.Package{p})
 	assert.NoError(t, err)
-	a, err := apt.New("chisel-proxy", "amd64", []*deb.Package{p}, signer)
-	assert.NoError(t, err)
-	return a, signer
+	return a
 }
 
 func TestPatchYAMLInjectsArchiveAndKey(t *testing.T) {
@@ -71,10 +68,10 @@ public-keys:
     armor: |
       placeholder
 `
-	a, signer := testArchiveAndSigner(t)
-	armor, err := signer.ArmoredPublicKey()
+	a := testArchive(t)
+	armor, err := a.PublicKey()
 	assert.NoError(t, err)
-	out, err := patchYAML([]byte(src), a, signer.KeyID(), armor, "")
+	out, err := patchYAML([]byte(src), a, a.KeyID(), armor, "")
 	assert.NoError(t, err)
 
 	var doc yDoc
@@ -100,7 +97,7 @@ public-keys:
 
 	key, ok := doc.PublicKeys["chisel-proxy-key"]
 	assert.That(t, ok, "proxy public key not added")
-	assert.Equal(t, key.ID, signer.KeyID())
+	assert.Equal(t, key.ID, a.KeyID())
 	assert.ContainsString(t, key.Armor, "BEGIN PGP PUBLIC KEY BLOCK")
 }
 
@@ -126,8 +123,8 @@ public-keys:
 	assert.NoError(t, os.MkdirAll(filepath.Join(src, "slices"), 0755))
 	assert.NoError(t, os.WriteFile(filepath.Join(src, "slices", "hello.yaml"), []byte("package: hello\n"), 0644))
 
-	a, signer := testArchiveAndSigner(t)
-	dir, cleanup, err := Inject(src, a, signer, "", nil)
+	a := testArchive(t)
+	dir, cleanup, err := Inject(src, a, "", nil)
 	assert.NoError(t, err)
 	defer func() { _ = cleanup() }()
 
@@ -151,8 +148,8 @@ func TestInjectSplicesSliceFiles(t *testing.T) {
 	sliceSrc := filepath.Join(t.TempDir(), "demo-hello.yaml")
 	assert.NoError(t, os.WriteFile(sliceSrc, []byte("package: demo-hello\n"), 0644))
 
-	a, signer := testArchiveAndSigner(t)
-	dir, cleanup, err := Inject(src, a, signer, "", []string{sliceSrc})
+	a := testArchive(t)
+	dir, cleanup, err := Inject(src, a, "", []string{sliceSrc})
 	assert.NoError(t, err)
 	defer func() { _ = cleanup() }()
 
@@ -192,26 +189,61 @@ func TestChoosePriorityShiftsForPositiveSlot(t *testing.T) {
 	assert.Equal(t, mapValue(archives.Content[1], "priority").Value, "2")
 }
 
-func TestSliceTarget(t *testing.T) {
-	dir := t.TempDir()
-	write := func(name, s string) string {
-		p := filepath.Join(dir, name)
-		assert.NoError(t, os.WriteFile(p, []byte(s), 0644))
-		return p
-	}
-	deb := write("demo.yaml", "package: demo\n")
-	store := write("bin-demo.yaml", "package: demo\nstore: bin\ndefault-track: \"1.0\"\n")
+func TestSyntheticHoldsOnlyTheProxyArchive(t *testing.T) {
+	a := testArchive(t)
+	slice := filepath.Join(t.TempDir(), "demo.yaml")
+	assert.NoError(t, os.WriteFile(slice, []byte("package: demo\n"), 0644))
 
-	for _, c := range []struct{ path, format, want string }{
-		{deb, "v3", "slices/demo.yaml"},
+	dir, cleanup, err := Synthetic(a, "", []string{slice})
+	assert.NoError(t, err)
+	defer func() { assert.NoError(t, cleanup()) }()
+
+	raw, err := os.ReadFile(filepath.Join(dir, "chisel.yaml"))
+	assert.NoError(t, err)
+	var doc yDoc
+	assert.NoError(t, yaml.Unmarshal(raw, &doc))
+	assert.Equal(t, doc.Format, "v1")
+	assert.Len(t, doc.Archives, 1)
+	ours, ok := doc.Archives["chisel-proxy"]
+	assert.That(t, ok, "proxy archive missing")
+	assert.Equal(t, ours.Version, "0.0.0")
+	assert.Equal(t, *ours.Priority, 1000)
+	assert.Equal(t, doc.PublicKeys["chisel-proxy-key"].ID, a.KeyID())
+	// The entry is block style, readable in a kept copy.
+	assert.ContainsString(t, string(raw), "archives:\n    chisel-proxy:\n")
+
+	got, err := os.ReadFile(filepath.Join(dir, "slices", "demo.yaml"))
+	assert.NoError(t, err)
+	assert.Equal(t, string(got), "package: demo\n")
+}
+
+func TestStoreSliceTarget(t *testing.T) {
+	const store = "package: demo\nstore: bin\ndefault-track: \"1.0\"\n"
+	for _, c := range []struct{ yaml, format, want string }{
+		{"package: demo\n", "v3", ""},
 		{store, "v3", "bin-slices/demo.yaml"},
 		{store, "v4", "slices/demo.yaml"},
 	} {
-		got, err := sliceTarget(c.path, c.format)
+		got, err := storeSliceTarget([]byte(c.yaml), c.format)
 		assert.NoError(t, err)
 		assert.Equal(t, filepath.ToSlash(got), c.want)
 	}
 
-	_, err := sliceTarget(write("bad.yaml", "package: ../x\nstore: bin\n"), "v3")
+	_, err := storeSliceTarget([]byte("package: ../x\nstore: bin\n"), "v3")
 	assert.Error(t, err, assert.AnyError)
+}
+
+func TestInjectSplicesStoreSliceIntoBinSlices(t *testing.T) {
+	src := t.TempDir()
+	assert.NoError(t, os.WriteFile(filepath.Join(src, "chisel.yaml"),
+		[]byte("format: v3\narchives:\n  ubuntu:\n    version: \"24.04\"\n"), 0644))
+	slice := filepath.Join(t.TempDir(), "any-name.yaml")
+	assert.NoError(t, os.WriteFile(slice, []byte("package: demo\nstore: bin\n"), 0644))
+
+	dir, cleanup, err := Inject(src, testArchive(t), "", []string{slice})
+	assert.NoError(t, err)
+	defer func() { _ = cleanup() }()
+
+	_, err = os.Stat(filepath.Join(dir, "bin-slices", "demo.yaml"))
+	assert.NoError(t, err)
 }
