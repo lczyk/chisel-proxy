@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"io"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/lczyk/assert"
@@ -109,4 +110,56 @@ func BenchmarkNew(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestReadLoadsWrittenKey(t *testing.T) {
+	s, err := newWithBits("t", "t@example.invalid", 1024)
+	assert.NoError(t, err)
+	var buf bytes.Buffer
+	assert.NoError(t, s.WritePrivateKey(&buf))
+
+	got, err := Read(&buf)
+	assert.NoError(t, err)
+	assert.Equal(t, got.KeyID(), s.KeyID())
+	assert.Equal(t, mustArmor(t, got), mustArmor(t, s))
+
+	// The loaded key signs, and what it signs verifies against the original's
+	// public key, the check chisel makes.
+	signed, err := got.ClearSign([]byte("Label: Ubuntu\n"))
+	assert.NoError(t, err)
+	block, _ := clearsign.Decode(signed)
+	assert.NotNil(t, block, "clearsign.Decode returned nil block")
+	p, err := packet.NewReader(block.ArmoredSignature.Body).Next()
+	assert.NoError(t, err)
+	sig, ok := p.(*packet.Signature)
+	assert.That(t, ok, "no signature packet")
+	h := sig.Hash.New()
+	_, err = h.Write(block.Bytes)
+	assert.NoError(t, err)
+	pub, _ := decodeKeys(t, []byte(mustArmor(t, s)))
+	assert.NoError(t, pub[0].VerifySignature(h, sig))
+}
+
+func TestReadRefuses(t *testing.T) {
+	s, err := newWithBits("t", "t@example.invalid", 1024)
+	assert.NoError(t, err)
+	public := mustArmor(t, s)
+	locked, err := newWithBits("t", "t@example.invalid", 1024)
+	assert.NoError(t, err)
+	assert.NoError(t, locked.entity.PrivateKey.Encrypt([]byte("pw")))
+	for name, in := range map[string]string{
+		"garbage":    "not a key",
+		"public key": public,
+		"encrypted":  mustPrivate(t, locked),
+	} {
+		_, err := Read(strings.NewReader(in))
+		assert.That(t, err != nil, name+": want an error")
+	}
+}
+
+func mustPrivate(t *testing.T, s *Signer) string {
+	t.Helper()
+	var buf bytes.Buffer
+	assert.NoError(t, s.WritePrivateKey(&buf))
+	return buf.String()
 }

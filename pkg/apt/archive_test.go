@@ -105,3 +105,26 @@ func TestKeyMatchesInRelease(t *testing.T) {
 	assert.ContainsString(t, armor, "BEGIN PGP PUBLIC KEY BLOCK")
 	assert.Len(t, a.KeyID(), 16)
 }
+
+// Archives made with one Signer, or one saved and read back, share its key.
+func TestNewWithSignerSharesKey(t *testing.T) {
+	s, err := NewSigner()
+	assert.NoError(t, err)
+	a, err := NewWithSigner("one", "amd64", nil, s)
+	assert.NoError(t, err)
+	b, err := NewWithSigner("two", "amd64", nil, s)
+	assert.NoError(t, err)
+	assert.Equal(t, a.KeyID(), s.KeyID())
+	assert.Equal(t, b.KeyID(), s.KeyID())
+
+	var buf bytes.Buffer
+	assert.NoError(t, s.WritePrivateKey(&buf))
+	loaded, err := ReadSigner(&buf)
+	assert.NoError(t, err)
+	c, err := NewWithSigner("three", "amd64", nil, loaded)
+	assert.NoError(t, err)
+	assert.Equal(t, c.KeyID(), s.KeyID())
+
+	_, err = NewWithSigner("four", "amd64", nil, nil)
+	assert.Error(t, err, assert.AnyError)
+}

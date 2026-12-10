@@ -1,7 +1,8 @@
 // Package apt synthesises an in-memory apt archive for a single synthetic suite:
 // a signed InRelease, a gzipped Packages index, and the input .debs. The archive
-// signs itself with an ephemeral key generated per archive; KeyID and PublicKey
-// expose what a client needs to trust it. Match and Serve answer the paths an
+// signs itself with an ephemeral key generated per archive, or with a Signer
+// the caller made earlier; KeyID and PublicKey expose what a client needs to
+// trust it. Match and Serve answer the paths an
 // apt client (chisel included) requests for the suite. The exact fields and
 // paths here are dictated by chisel's internal/archive reader.
 package apt
@@ -17,7 +18,6 @@ import (
 	"time"
 
 	"github.com/lczyk/chisel-proxy/pkg/deb"
-	"github.com/lczyk/chisel-proxy/pkg/internal/sign"
 )
 
 // Archive is the synthesised, signed archive for one suite.
@@ -29,7 +29,7 @@ type Archive struct {
 	pkgs   []*deb.Package
 	byPool map[string]*deb.Package // pool-relative path -> package
 
-	signer      *sign.Signer
+	signer      *Signer
 	inRelease   []byte
 	packagesRaw []byte
 	packagesGz  []byte
@@ -38,9 +38,17 @@ type Archive struct {
 // New synthesises and signs the archive with a fresh ephemeral key. suite names
 // the suite/codename and the single component.
 func New(suite, arch string, pkgs []*deb.Package) (*Archive, error) {
-	signer, err := sign.New(suite, suite+"@localhost")
+	signer, err := NewSigner()
 	if err != nil {
 		return nil, err
+	}
+	return NewWithSigner(suite, arch, pkgs, signer)
+}
+
+// NewWithSigner is New with a key the caller made earlier.
+func NewWithSigner(suite, arch string, pkgs []*deb.Package, signer *Signer) (*Archive, error) {
+	if signer == nil {
+		return nil, fmt.Errorf("no signer")
 	}
 	// An empty archive is valid: a slice-only run still injects the archive and
 	// passes everything through to upstream.
@@ -65,7 +73,7 @@ func New(suite, arch string, pkgs []*deb.Package) (*Archive, error) {
 		return nil, err
 	}
 	a.packagesGz = gz
-	inRel, err := signer.ClearSign([]byte(a.buildRelease()))
+	inRel, err := signer.s.ClearSign([]byte(a.buildRelease()))
 	if err != nil {
 		return nil, fmt.Errorf("cannot sign InRelease: %w", err)
 	}
@@ -81,7 +89,7 @@ func (a *Archive) Packages() []*deb.Package { return a.pkgs }
 func (a *Archive) KeyID() string { return a.signer.KeyID() }
 
 // PublicKey returns the signing key's public half as an armored block.
-func (a *Archive) PublicKey() (string, error) { return a.signer.ArmoredPublicKey() }
+func (a *Archive) PublicKey() (string, error) { return a.signer.s.ArmoredPublicKey() }
 
 func (a *Archive) poolPath(p *deb.Package) string {
 	return fmt.Sprintf("pool/%s/%s_%s_%s.deb", a.Suite, p.Name, p.Version, p.Arch)
