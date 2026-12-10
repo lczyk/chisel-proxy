@@ -200,7 +200,8 @@ each positional is one of:
   <slice.yaml>  a package slices file, spliced into the release checkout (cut, info)
 
 flags:
-  --release <dir>   chisel-releases checkout to inject into (cut, info; default ".")
+  --release <dir>   chisel-releases checkout to inject into (cut, info; default ".",
+                    or, with no chisel.yaml there, a release of the proxy archive alone)
   --port <n>        proxy port (default: auto-pick a free one)
   --name <s>        suite/component/archive name (default "chisel-proxy")
   --arch <a>        Debian architecture (cut, serve; default: infer from host)

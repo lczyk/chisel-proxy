@@ -188,3 +188,31 @@ func TestChoosePriorityShiftsForPositiveSlot(t *testing.T) {
 	assert.That(t, p >= 1, "proxy priority must be strictly positive")
 	assert.Equal(t, mapValue(archives.Content[1], "priority").Value, "2")
 }
+
+func TestSyntheticHoldsOnlyTheProxyArchive(t *testing.T) {
+	a := testArchive(t)
+	slice := filepath.Join(t.TempDir(), "demo.yaml")
+	assert.NoError(t, os.WriteFile(slice, []byte("package: demo\n"), 0644))
+
+	dir, cleanup, err := Synthetic(a, "", []string{slice})
+	assert.NoError(t, err)
+	defer func() { assert.NoError(t, cleanup()) }()
+
+	raw, err := os.ReadFile(filepath.Join(dir, "chisel.yaml"))
+	assert.NoError(t, err)
+	var doc yDoc
+	assert.NoError(t, yaml.Unmarshal(raw, &doc))
+	assert.Equal(t, doc.Format, "v1")
+	assert.Len(t, doc.Archives, 1)
+	ours, ok := doc.Archives["chisel-proxy"]
+	assert.That(t, ok, "proxy archive missing")
+	assert.Equal(t, ours.Version, "0.0.0")
+	assert.Equal(t, *ours.Priority, 1000)
+	assert.Equal(t, doc.PublicKeys["chisel-proxy-key"].ID, a.KeyID())
+	// The entry is block style, readable in a kept copy.
+	assert.ContainsString(t, string(raw), "archives:\n    chisel-proxy:\n")
+
+	got, err := os.ReadFile(filepath.Join(dir, "slices", "demo.yaml"))
+	assert.NoError(t, err)
+	assert.Equal(t, string(got), "package: demo\n")
+}

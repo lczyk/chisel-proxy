@@ -2,7 +2,8 @@
 // checkout for the forwarded chisel verbs (`cut`, `info`): it copies the
 // checkout to a temp dir and adds a low-priority archive entry plus the
 // ephemeral public key to the copy's chisel.yaml, leaving the user's checkout
-// untouched. It also renders the same blocks as text for `serve` mode to print.
+// untouched. Without a checkout, it makes a release of the proxy archive alone.
+// It also renders the same blocks as text for `serve` mode to print.
 package release
 
 import (
@@ -52,6 +53,41 @@ func Inject(src string, a *apt.Archive, version string, slicePaths []string) (di
 		_ = rel.Remove()
 		return "", nil, err
 	}
+	return addSlices(rel, slicePaths)
+}
+
+// syntheticYAML is the least chisel.yaml chisel takes: a maintenance window
+// around any date it will run on, and no archives until the proxy's is added.
+const syntheticYAML = `format: v1
+maintenance:
+  standard: 2000-01-01
+  end-of-life: 9999-12-31
+archives: {}
+`
+
+// Synthetic is Inject without a checkout: a fresh release whose only archive is
+// the proxy's, with the slices files in slicePaths. If version is "" the
+// archive gets "0.0.0", the version of a packed directory.
+func Synthetic(a *apt.Archive, version string, slicePaths []string) (dir string, cleanup func() error, err error) {
+	if version == "" {
+		version = "0.0.0"
+	}
+	armor, err := a.PublicKey()
+	if err != nil {
+		return "", nil, err
+	}
+	patched, err := patchYAML([]byte(syntheticYAML), a, a.KeyID(), armor, version)
+	if err != nil {
+		return "", nil, err
+	}
+	rel, err := temprelease.New(patched)
+	if err != nil {
+		return "", nil, err
+	}
+	return addSlices(rel, slicePaths)
+}
+
+func addSlices(rel *temprelease.Release, slicePaths []string) (string, func() error, error) {
 	for _, sp := range slicePaths {
 		if err := rel.AddSlice(sp); err != nil {
 			_ = rel.Remove()
@@ -81,6 +117,7 @@ func patchYAML(raw []byte, a *apt.Archive, keyID, armor, version string) ([]byte
 	if archives == nil || archives.Kind != yaml.MappingNode {
 		return nil, fmt.Errorf("chisel.yaml: no archives section")
 	}
+	archives.Style &^= yaml.FlowStyle // an empty `{}` would keep our entry on one line
 
 	prio, err := choosePriority(archives)
 	if err != nil {

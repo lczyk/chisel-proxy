@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"os/exec"
@@ -82,8 +84,11 @@ func runChisel(verb string, args []string) int {
 		return 1
 	}
 	releaseDir := f.release
+	synthetic := false
 	if releaseDir == "" {
 		releaseDir = "."
+		_, err := os.Stat("chisel.yaml")
+		synthetic = errors.Is(err, fs.ErrNotExist)
 	}
 
 	pkgs, sliceFiles, err := buildInputs(pos, deb.Defaults{Arch: arch, Version: f.version})
@@ -106,7 +111,14 @@ func runChisel(verb string, args []string) int {
 	}
 	defer func() { _ = stop() }()
 
-	tmpRelease, cleanupRel, err := release.Inject(releaseDir, archive, f.version, sliceFiles)
+	var tmpRelease string
+	var cleanupRel func() error
+	if synthetic {
+		fmt.Fprintf(os.Stderr, "[chisel-proxy] no chisel.yaml here and no --release, so the proxy archive is the only one\n")
+		tmpRelease, cleanupRel, err = release.Synthetic(archive, f.version, sliceFiles)
+	} else {
+		tmpRelease, cleanupRel, err = release.Inject(releaseDir, archive, f.version, sliceFiles)
+	}
 	if err != nil {
 		errf(err)
 		return 1
