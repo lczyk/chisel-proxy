@@ -1,0 +1,140 @@
+name: release
+
+# A pushed version tag builds the binaries and publishes a github release with
+# them. The library tag pkg/v<x.y.z> that goes out in the same push does not
+# match, so one release push is one run.
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      #
+
+permissions:
+  contents: read
+
+# A re-run of a tag waits for the run before it, so two never publish at once.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  build:
+    name: build ${{ matrix.goos }}/${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The linux set is the one chisel publishes binaries for.
+        include:
+          - {goos: linux, goarch: amd64}
+          - {goos: linux, goarch: arm}
+          - {goos: linux, goarch: arm64}
+          - {goos: linux, goarch: ppc64le}
+          - {goos: linux, goarch: riscv64}
+          - {goos: linux, goarch: s390x}
+          - {goos: darwin, goarch: amd64}
+          - {goos: darwin, goarch: arm64}
+          #
+    env:
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.27'
+
+      # The binary reports the version in VERSION, so the two must agree.
+      - name: Check the tag against VERSION
+        run: |
+          version=$(grep -v -e '^#' -e '^[[:space:]]*$' VERSION | head -n 1)
+          if [ "v${version}" != "${TAG}" ]; then
+              echo "::error::the tag is ${TAG} but VERSION says ${version}"
+              exit 1
+          fi
+
+      - name: Build
+        run: go build -trimpath -ldflags='-s -w' -o dist/chisel-proxy ./cmd/chisel-proxy
+
+      - name: Check the binary's target
+        run: |
+          go version -m dist/chisel-proxy > buildinfo.txt
+          grep -q "GOOS=${GOOS}\$" buildinfo.txt
+          grep -q "GOARCH=${GOARCH}\$" buildinfo.txt
+
+      - name: Check the version the binary reports
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        run: |
+          # "<version>", or "<version> @ <commit> (...)" with vcs info.
+          reported=$(dist/chisel-proxy version)
+          reported="${reported%% *}"
+          if [ "v${reported}" != "${TAG}" ]; then
+              echo "::error::the tag is ${TAG} but the binary reports ${reported}"
+              exit 1
+          fi
+
+      - name: Pack
+        run: |
+          archive="chisel-proxy_${TAG}_${GOOS}_${GOARCH}.tar.gz"
+          cp LICENSE README.md dist/
+          tar -czf "${archive}" --owner=0 --group=0 --numeric-owner \
+              -C dist chisel-proxy LICENSE README.md
+          sha384sum "${archive}" > "${archive}.sha384"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: chisel-proxy_${{ github.ref_name }}_${{ matrix.goos }}_${{ matrix.goarch }}
+          path: |
+            chisel-proxy_*.tar.gz
+            chisel-proxy_*.tar.gz.sha384
+          if-no-files-found: error
+
+  # Runs only when every build passed, so a release never lacks a platform.
+  release:
+    name: publish the release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # to create the release and upload its assets
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # The notes need the history back to the previous version tag.
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Check the assets
+        run: |
+          ls -l dist
+          (cd dist && sha384sum --check --quiet ./*.sha384)
+          count=$(find dist -name '*.tar.gz' | wc -l)
+          if [ "${count}" -ne 8 ]; then
+              echo "::error::expected 8 archives, found ${count}"
+              exit 1
+          fi
+
+      - name: Write the notes
+        run: .github/release-notes.sh "${TAG}" | tee notes.md
+
+      # The release is a draft until every asset is up, so it is never public
+      # with some missing. A re-run finds the release of the run before it.
+      - name: Publish
+        run: |
+          if ! gh release view "${TAG}" > /dev/null 2>&1; then
+              gh release create "${TAG}" --draft --verify-tag --title "${TAG}" --notes-file notes.md
+          fi
+          gh release upload "${TAG}" dist/* --clobber
+          gh release edit "${TAG}" --draft=false --title "${TAG}" --notes-file notes.md
