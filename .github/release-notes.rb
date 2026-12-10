@@ -1,14 +1,14 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# Prints the release notes of a version tag: the subjects of the commits since
-# the version tag before it, grouped by their conventional prefix.
+# Prints release notes for a version tag: commit subjects since the previous
+# version tag, grouped by conventional prefix.
 #
 # usage: release-notes.rb <tag>
 
 require "open3"
 
-# The commit types, in the order of their sections, with the section titles.
+# Conventional commit types and their section titles, in output order.
 TITLES = {
   "feat" => "features",
   "fix" => "fixes",
@@ -36,8 +36,8 @@ abort "usage: release-notes.rb <tag>" unless ARGV.size == 1
 tag = ARGV.first
 git("rev-parse", "--verify", "--quiet", "refs/tags/#{tag}^{commit}") or abort "release-notes: no tag #{tag}"
 
-# The nearest version tag below this one. A pkg/v* tag never matches: it does
-# not start with v.
+# Nearest earlier version tag. pkg/v* tags never match since they do not start
+# with v.
 previous = git("describe", "--tags", "--abbrev=0", "--match", "v[0-9]*.[0-9]*.[0-9]*", "#{tag}^")
 range = previous ? "#{previous}..#{tag}" : tag
 log = git("log", "--no-merges", "--reverse", "--format=%h %s", range) or abort "release-notes: git log failed"

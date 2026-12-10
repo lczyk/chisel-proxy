@@ -1,7 +1,7 @@
 name: release
 
-# A pushed v<x.y.z> tag publishes a github release with binaries. The
-# pkg/v<x.y.z> tag of the same push does not match.
+# Publishes a github release with binaries when a v<x.y.z> tag is pushed.
+# Companion pkg/v<x.y.z> tags do not match this pattern.
 on:
   push:
     tags:
@@ -10,7 +10,7 @@ on:
 permissions:
   contents: read
 
-# Runs of one tag go one at a time.
+# Run only one release at a time per tag.
 concurrency:
   group: release-${{ github.ref }}
 
@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The linux set is the one chisel publishes binaries for.
+        # Linux targets match the platforms chisel publishes binaries for.
         include:
           - {goos: linux, goarch: amd64}
           - {goos: linux, goarch: arm}
@@ -46,7 +46,7 @@ jobs:
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: '1.27'
-          cache: false # a release is not built from a cache a PR could have written
+          cache: false # never reuse a cache that a PR could have populated
 
       - name: Build and pack
         run: |
@@ -62,7 +62,7 @@ jobs:
           path: chisel-proxy_*.tar.gz*
           if-no-files-found: error
 
-  # Needs every build, so a release never lacks a platform.
+  # Wait for all target builds so no platform is missing from the release.
   release:
     name: publish
     needs: build
@@ -82,35 +82,36 @@ jobs:
           path: dist
           merge-multiple: true
 
-      # The binaries report the version in VERSION. And a tag moved since this
-      # run began would get these binaries under another commit's name.
+      # Verify the tag matches VERSION (which is compiled into the binaries) and
+      # still points to this commit on origin, so a moved tag cannot publish
+      # binaries built from the wrong commit.
       - name: Check the tag
         run: |
           version=$(grep -m 1 '^[0-9]' VERSION || true)
           if [ "v${version}" != "${TAG}" ]; then
-              echo "::error::the tag is ${TAG} but VERSION says ${version}"
+              echo "::error::tag ${TAG} does not match VERSION (${version})"
               exit 1
           fi
-          # An annotated tag has a peeled row for its commit, a lightweight
-          # one only its own.
+          # Annotated tags expose their commit via ^{}, while lightweight tags
+          # only have the direct ref.
           there=$(git ls-remote origin "refs/tags/${TAG}^{}" | cut -f 1)
           if [ -z "${there}" ]; then
               there=$(git ls-remote origin "refs/tags/${TAG}" | cut -f 1)
           fi
           if [ "$(git rev-parse HEAD)" != "${there}" ]; then
-              echo "::error::${TAG} is at ${there:-nothing} on origin, not at the commit this run built"
+              echo "::error::${TAG} on origin points to ${there:-nothing}, not the commit built by this run"
               exit 1
           fi
 
-      # A draft until every asset is up, so the release is never public with
-      # some missing. A re-run takes over the draft of a run that failed part
-      # way. A public release is never touched again.
+      # Keep the release as a draft until all assets are uploaded so a partial
+      # release is never published. Re-runs reuse an existing draft from a
+      # failed attempt, but refuse to modify an already-published release.
       - name: Publish
         run: |
           .github/release-notes.rb "${TAG}" > notes.md
           if draft=$(gh release view "${TAG}" --json isDraft --jq .isDraft 2> view.err); then
               if [ "${draft}" != "true" ]; then
-                  echo "::error::${TAG} is released already; delete the release to publish it again"
+                  echo "::error::${TAG} is already published -- delete the release before re-running"
                   exit 1
               fi
           elif grep -q 'release not found' view.err; then
